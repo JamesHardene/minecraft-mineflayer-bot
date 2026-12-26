@@ -81,10 +81,22 @@ function finiteNumber(value) {
 }
 
 let sensitivePassword = null;
+let sensitiveLoginCommand = '/l';
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function redactSensitive(value) {
   let text = String(value || '');
-  if (sensitivePassword) text = text.split(sensitivePassword).join('[REDACTED]');
+  if (!sensitivePassword) return text;
+  const cmdPattern = new RegExp(`(${escapeRegExp(sensitiveLoginCommand)}\\s+)${escapeRegExp(sensitivePassword)}(?=\\s|$)`, 'g');
+  text = text.replace(cmdPattern, '$1[REDACTED]');
+  if (sensitivePassword.length >= 4) {
+    text = text.split(sensitivePassword).join('[REDACTED]');
+  } else if (text.trim() === sensitivePassword) {
+    text = '[REDACTED]';
+  }
   return text;
 }
 
@@ -97,19 +109,77 @@ function redactValue(value) {
   return value;
 }
 
+function extractChatText(node, depth = 0) {
+  if (node === undefined || node === null || depth > 20) return '';
+  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => extractChatText(item, depth + 1)).join('');
+  }
+  if (typeof node !== 'object') return '';
+
+  // Unwrap prismarine-nbt tagged nodes ({ type: 'string'|'compound'|'list', value: ... })
+  if (typeof node.type === 'string' && Object.prototype.hasOwnProperty.call(node, 'value')) {
+    if (node.type === 'string') return String(node.value || '');
+    if (node.type === 'compound') return extractChatText(node.value, depth + 1);
+    if (node.type === 'list') {
+      const listValue = node.value && Object.prototype.hasOwnProperty.call(node.value, 'value')
+        ? node.value.value
+        : node.value;
+      return extractChatText(listValue, depth + 1);
+    }
+    return '';
+  }
+
+  let text = '';
+  if (Object.prototype.hasOwnProperty.call(node, 'text')) {
+    text += extractChatText(node.text, depth + 1);
+  } else if (Object.prototype.hasOwnProperty.call(node, '')) {
+    text += extractChatText(node[''], depth + 1);
+  } else if (Object.prototype.hasOwnProperty.call(node, 'fallback')) {
+    text += extractChatText(node.fallback, depth + 1);
+  } else if (Object.prototype.hasOwnProperty.call(node, 'translate')) {
+    const key = extractChatText(node.translate, depth + 1);
+    const args = Object.prototype.hasOwnProperty.call(node, 'with')
+      ? extractChatText(node.with, depth + 1)
+      : '';
+    text += args ? `${key} (${args})` : key;
+  }
+  if (Object.prototype.hasOwnProperty.call(node, 'extra')) {
+    text += extractChatText(node.extra, depth + 1);
+  }
+  return text;
+}
+
 function cleanReason(reason) {
   if (reason === undefined || reason === null) return null;
   let value;
-  if (typeof reason === 'string') value = reason;
-  else {
-    try {
-      value = JSON.stringify(reason);
-    } catch {
-      value = String(reason);
+  if (typeof reason === 'string') {
+    value = reason;
+    if (value.trim().startsWith('{')) {
+      try {
+        const extracted = extractChatText(JSON.parse(value)).replace(/\s*\n+\s*/g, ' | ').trim();
+        if (extracted) value = extracted;
+      } catch {
+        // Keep original string if it is not valid JSON.
+      }
+    }
+  } else {
+    const extracted = extractChatText(reason).replace(/\s*\n+\s*/g, ' | ').trim();
+    if (extracted) {
+      value = extracted;
+    } else {
+      try {
+        value = JSON.stringify(reason);
+      } catch {
+        value = String(reason);
+      }
     }
   }
   return redactSensitive(value);
 }
+
 
 const cliPassword = passwordArgument();
 const configuredPassword = process.env.MC_LOGIN_PASSWORD !== undefined
@@ -130,7 +200,10 @@ const config = {
   statusIntervalMs: secondsEnv('MC_STATUS_INTERVAL_SECONDS', 3, 1, 60),
   antiAfk: booleanEnv('MC_ANTIAFK', true),
   antiAfkIntervalMs: secondsEnv('MC_ANTIAFK_INTERVAL_SECONDS', 45, 10, 3600),
+  physicsEnabled: booleanEnv('MC_PHYSICS_ENABLED', false),
   profilesFolder: process.env.MC_PROFILES_FOLDER || path.join(dataDir, 'auth'),
+
+
   controlMaxText: integerEnv('MCBOT_CONTROL_MAX_TEXT', 256, 32, 4096),
   loginPassword: validateLoginPassword(configuredPassword),
   loginDelayMs: secondsEnv('MC_LOGIN_DELAY_SECONDS', 3, 0, 60),
@@ -142,6 +215,7 @@ if (!['offline', 'microsoft'].includes(config.auth)) {
 }
 
 sensitivePassword = config.loginPassword;
+sensitiveLoginCommand = config.loginCommand;
 
 const state = {
   schemaVersion: 2,
@@ -175,6 +249,25 @@ let loginTimer = null;
 const loginHandledBots = new WeakSet();
 let statusTimer = null;
 let antiAfkTimer = null;
+
+function clearAntiAfkTimer() {
+  if (antiAfkTimer) {
+    clearTimeout(antiAfkTimer);
+    antiAfkTimer = null;
+  }
+}
+
+function scheduleAntiAfk(currentBot, delayMs = config.antiAfkIntervalMs) {
+  clearAntiAfkTimer();
+  if (!config.antiAfk || !config.physicsEnabled || stopping || bot !== currentBot) return;
+  const jitter = Math.floor(Math.random() * 5000);
+  antiAfkTimer = setTimeout(() => {
+    antiAfkTimer = null;
+    if (stopping || bot !== currentBot || state.status !== 'online') return;
+    antiAfkTick();
+    scheduleAntiAfk(currentBot, config.antiAfkIntervalMs);
+  }, Math.max(1000, delayMs + jitter));
+}
 let controlServer = null;
 const controlClients = new Set();
 let stopping = false;
@@ -365,8 +458,8 @@ function clearLoginTimer() {
 }
 
 function scheduleServerLogin(currentBot) {
-  clearLoginTimer();
   if (!config.loginPassword || loginHandledBots.has(currentBot)) return;
+  clearLoginTimer();
   loginHandledBots.add(currentBot);
 
   loginTimer = setTimeout(() => {
@@ -527,7 +620,7 @@ function attachBotEvents(currentBot) {
   currentBot.on('spawn', () => {
     if (bot !== currentBot) return;
     state.status = 'online';
-    state.connectedAt = new Date().toISOString();
+    if (!state.connectedAt) state.connectedAt = new Date().toISOString();
     state.disconnectedAt = null;
     state.nextReconnectAt = null;
     state.reconnectAttempt = 0;
@@ -535,6 +628,10 @@ function attachBotEvents(currentBot) {
     state.kickedReason = null;
     updateTelemetry();
     scheduleServerLogin(currentBot);
+    const firstAfkDelay = config.loginPassword
+      ? Math.max(config.antiAfkIntervalMs, config.loginDelayMs + 5000)
+      : config.antiAfkIntervalMs;
+    scheduleAntiAfk(currentBot, firstAfkDelay);
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
     log('info', 'minecraft spawn completed');
   });
@@ -557,6 +654,7 @@ function attachBotEvents(currentBot) {
   currentBot.on('kicked', (reason) => {
     if (bot !== currentBot) return;
     clearLoginTimer();
+    clearAntiAfkTimer();
     state.status = 'kicked';
     state.kickedReason = cleanReason(reason);
     writeStatus();
@@ -566,17 +664,29 @@ function attachBotEvents(currentBot) {
 
   currentBot.on('error', (error) => {
     if (bot !== currentBot) return;
-    clearLoginTimer();
-    state.status = 'error';
+    const isOnline = state.status === 'online';
+    const clientEnded = Boolean(
+      !currentBot._client
+      || currentBot._client.ended
+      || (currentBot._client.socket && currentBot._client.socket.destroyed)
+    );
     state.lastError = redactSensitive(error && error.message ? error.message : String(error));
+    if (!isOnline || clientEnded) {
+      clearLoginTimer();
+      state.status = 'error';
+    }
     writeStatus();
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
-    log('error', 'minecraft client error', { error: state.lastError });
+    log('error', 'minecraft client error', { error: state.lastError, online: isOnline });
+    if (clientEnded && !stopping) {
+      scheduleReconnect();
+    }
   });
 
   currentBot.on('end', (reason) => {
     if (bot !== currentBot) return;
     clearLoginTimer();
+    clearAntiAfkTimer();
     bot = null;
     state.disconnectedAt = new Date().toISOString();
     state.connectedAt = null;
@@ -622,6 +732,8 @@ function connect() {
       username: config.username,
       auth: config.auth,
       version: config.version,
+      brand: 'vanilla',
+      physicsEnabled: config.physicsEnabled,
       profilesFolder: config.profilesFolder
     });
   } catch (error) {
@@ -638,12 +750,17 @@ function connect() {
 }
 
 function antiAfkTick() {
-  if (!config.antiAfk || !bot || state.status !== 'online' || !bot.entity) return;
+  if (!config.antiAfk || !config.physicsEnabled || !bot || !bot.physicsEnabled || state.status !== 'online' || !bot.entity) {
+    return;
+  }
 
-  const yaw = Number(bot.entity.yaw || 0) + Math.PI / 6;
-  const pitch = Number(bot.entity.pitch || 0);
+  const twoPi = Math.PI * 2;
+  const deltaYaw = (Math.random() < 0.5 ? -1 : 1) * (0.08 + Math.random() * 0.17);
+  const deltaPitch = (Math.random() - 0.5) * 0.12;
+  const yaw = (((Number(bot.entity.yaw || 0) + deltaYaw) % twoPi) + twoPi) % twoPi;
+  const pitch = Math.max(-Math.PI / 3, Math.min(Math.PI / 3, Number(bot.entity.pitch || 0) + deltaPitch));
   try {
-    const result = bot.look(yaw, pitch, true);
+    const result = bot.look(yaw, pitch, false);
     if (result && typeof result.catch === 'function') {
       result.catch((error) => log('debug', 'anti-AFK look update failed', { error: error.message }));
     }
@@ -657,7 +774,7 @@ function shutdown(signal) {
   stopping = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (statusTimer) clearInterval(statusTimer);
-  if (antiAfkTimer) clearInterval(antiAfkTimer);
+  clearAntiAfkTimer();
   clearLoginTimer();
   stopControlServer();
 
@@ -704,5 +821,4 @@ process.on('unhandledRejection', (error) => {
 writeStatus();
 startControlServer();
 statusTimer = setInterval(updateTelemetry, config.statusIntervalMs);
-antiAfkTimer = setInterval(antiAfkTick, config.antiAfkIntervalMs);
 connect();

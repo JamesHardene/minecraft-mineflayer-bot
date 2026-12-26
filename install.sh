@@ -49,11 +49,24 @@ prompt_value() {
   local default=$3
   local value=${!variable:-}
   if [[ -z "$value" ]]; then
-    if [[ -n "$default" ]]; then
-      read -r -p "$label [$default]：" value
-      value=${value:-$default}
+    if [[ -t 0 ]]; then
+      if [[ -n "$default" ]]; then
+        read -r -p "$label [$default]：" value || die '已取消输入'
+        value=${value:-$default}
+      else
+        read -r -p "$label：" value || die '已取消输入'
+      fi
+    elif [[ -r /dev/tty ]]; then
+      if [[ -n "$default" ]]; then
+        read -r -p "$label [$default]：" value < /dev/tty || die '已取消输入'
+        value=${value:-$default}
+      else
+        read -r -p "$label：" value < /dev/tty || die '已取消输入'
+      fi
+    elif [[ -n "$default" ]]; then
+      value=$default
     else
-      read -r -p "$label：" value
+      die "非交互式环境下缺少 ${variable}；请通过环境变量传入 ${variable} 后重试"
     fi
   fi
   printf -v "$variable" '%s' "$value"
@@ -63,12 +76,15 @@ prompt_password() {
   if [[ "${MC_LOGIN_PASSWORD+x}" == x ]]; then
     return 0
   fi
-  if [[ ! -t 0 ]]; then
+  if [[ -t 0 ]]; then
+    read -r -s -p '服务器插件登录密码（回车跳过）：' MC_LOGIN_PASSWORD || MC_LOGIN_PASSWORD=''
+    printf '\n'
+  elif [[ -r /dev/tty ]]; then
+    read -r -s -p '服务器插件登录密码（回车跳过）：' MC_LOGIN_PASSWORD < /dev/tty || MC_LOGIN_PASSWORD=''
+    printf '\n' > /dev/tty 2>/dev/null || printf '\n'
+  else
     MC_LOGIN_PASSWORD=''
-    return 0
   fi
-  read -r -s -p '服务器插件登录密码（回车跳过）：' MC_LOGIN_PASSWORD
-  printf '\n'
 }
 
 ensure_tools() {
@@ -85,8 +101,38 @@ ensure_tools() {
   fi
 }
 
+github_release_urls() {
+  local suffix=$1
+  local item
+  local -A seen=()
+  local url
+  if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
+    local mirrors=()
+    IFS=',' read -r -a mirrors <<< "$MCBOT_GITHUB_MIRRORS"
+    for item in "${mirrors[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      item="${item%/}"
+      [[ -n "$item" ]] || continue
+      url="${item}/${REPO}/${suffix}"
+      if [[ -z "${seen[$url]:-}" ]]; then
+        seen["$url"]=1
+        printf '%s\n' "$url"
+      fi
+    done
+  fi
+  for url in \
+    "https://ghfast.top/https://github.com/${REPO}/${suffix}" \
+    "https://github.com/${REPO}/${suffix}"; do
+    if [[ -z "${seen[$url]:-}" ]]; then
+      seen["$url"]=1
+      printf '%s\n' "$url"
+    fi
+  done
+}
+
 resolve_release() {
-  local api_url json tag asset_url checksum_url
+  local api_url json tag candidate effective_url
   if [[ "$RELEASE_TAG" != 'latest' ]]; then
     validate_single_line 'MCBOT_RELEASE_TAG' "$RELEASE_TAG"
     [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die 'MCBOT_RELEASE_TAG 格式无效'
@@ -96,60 +142,85 @@ resolve_release() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   valid_https_url "$api_url" || die 'GitHub API 地址无效'
   json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url") ||
-    die '无法获取 GitHub latest Release；可设置 MCBOT_RELEASE_TAG 固定版本后重试'
-  tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-  [[ -n "$tag" ]] || die 'GitHub latest Release 缺少 tag_name'
+    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url" 2>/dev/null || true)
+  if [[ -n "$json" ]]; then
+    tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  fi
+  if [[ -z "${tag:-}" ]]; then
+    warn '无法直连 GitHub API 获取 latest Release，尝试通过镜像解析跳转'
+    while IFS= read -r candidate; do
+      valid_https_url "$candidate" || continue
+      effective_url=$(curl --proto '=https' --proto-redir '=https' -fsSLI --retry 2 --connect-timeout 10 --max-time 20 \
+        -o /dev/null -w '%{url_effective}' "$candidate" 2>/dev/null || true)
+      if [[ "$effective_url" =~ /releases/tag/([^/?#]+) ]]; then
+        tag=${BASH_REMATCH[1]}
+        break
+      fi
+    done < <(github_release_urls 'releases/latest')
+  fi
+  [[ -n "${tag:-}" ]] || die '无法获取 GitHub latest Release；可设置 MCBOT_RELEASE_TAG（及 MCBOT_RELEASE_SHA256）固定版本后重试'
   [[ "$tag" != *'/'* && "$tag" != *'..'* ]] || die 'GitHub Release tag 无效'
   RELEASE_API_TAG=$tag
-  asset_url="https://ghfast.top/https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${ASSET_NAME}"
 
   info "发现最新 Release：$RELEASE_API_TAG"
 }
 
+extract_sha256() {
+  local content=$1
+  printf '%s\n' "$content" | awk -v target="$ASSET_NAME" '
+    $0 ~ target && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { match($0, /[0-9A-Fa-f]{64}/); print substr($0, RSTART, 64); exit }
+    NR == 1 && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { match($0, /[0-9A-Fa-f]{64}/); print substr($0, RSTART, 64); exit }
+  '
+}
+
 resolve_checksum_asset() {
-  local api_url json name url digest
+  local api_url json name candidate raw digest parsed
+  local checksum_names=()
   [[ -n "$RELEASE_SHA256" ]] && return 0
   api_url="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_API_TAG}"
   valid_https_url "$api_url" || die 'GitHub Release API 地址无效'
-  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url") ||
-    die '无法获取 Release 资产清单；请设置 MCBOT_RELEASE_SHA256 后重试'
-  digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
-    /"name"[[:space:]]*:/ { in_asset = ($0 ~ "\\\"" target "\\\"") }
-    in_asset && /"digest"[[:space:]]*:/ {
-      if (match($0, /sha256:[0-9A-Fa-f]{64}/)) { print substr($0, RSTART + 7, 64); exit }
-    }
-    in_asset && /^[[:space:]]*}/ { in_asset = 0 }
-  ')
-  if [[ "$digest" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-    RELEASE_SHA256=$digest
-    return 0
+  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url" 2>/dev/null || true)
+  if [[ -n "$json" ]]; then
+    digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
+      /"name"[[:space:]]*:/ { in_asset = ($0 ~ "\\\"" target "\\\"") }
+      in_asset && /"digest"[[:space:]]*:/ {
+        if (match($0, /sha256:[0-9A-Fa-f]{64}/)) { print substr($0, RSTART + 7, 64); exit }
+      }
+      in_asset && /^[[:space:]]*}/ { in_asset = 0 }
+    ')
+    if [[ "$digest" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+      RELEASE_SHA256=$digest
+      return 0
+    fi
+    name=$(printf '%s' "$json" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(minecraft-bot-debian\.zip\.sha256\|SHA256SUMS\)".*/\1/p' | head -n 1)
+    if [[ -n "$name" ]]; then
+      checksum_names=("$name")
+    fi
+  else
+    warn '无法直连 GitHub API 获取校验和摘要，尝试通过镜像下载校验和文件'
   fi
-  name=$(printf '%s' "$json" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(minecraft-bot-debian\.zip\.sha256\|SHA256SUMS\)".*/\1/p' | head -n 1)
-  [[ -n "$name" ]] || die 'Release 没有 checksum 资产，请设置 MCBOT_RELEASE_SHA256'
-  url="https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${name}"
-  RELEASE_SHA256=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 "$url") ||
-    die '无法下载 Release checksum 资产'
-  RELEASE_SHA256=$(printf '%s\n' "$RELEASE_SHA256" | awk -v target="$ASSET_NAME" '
-    $0 ~ target && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { match($0, /[0-9A-Fa-f]{64}/); print substr($0, RSTART, 64); exit }
-    NR == 1 && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { print substr($0, 1, 64); exit }
-  ')
-  [[ -n "$RELEASE_SHA256" ]] || die 'checksum 资产中没有有效 SHA-256'
+  if ((${#checksum_names[@]} == 0)); then
+    checksum_names=("${ASSET_NAME}.sha256" 'SHA256SUMS')
+  fi
+  for name in "${checksum_names[@]}"; do
+    while IFS= read -r candidate; do
+      valid_https_url "$candidate" || continue
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$candidate" 2>/dev/null || true)
+      [[ -n "$raw" ]] || continue
+      parsed=$(extract_sha256 "$raw")
+      if [[ "$parsed" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+        RELEASE_SHA256=$parsed
+        return 0
+      fi
+    done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${name}")
+  done
+  die '无法获取或下载 Release 校验和；在 GitHub 受限环境中请设置 MCBOT_RELEASE_TAG 和 MCBOT_RELEASE_SHA256 后重试'
 }
 
 download_asset() {
-  local candidate result
-  local candidates=("https://ghfast.top/https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${ASSET_NAME}" "https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${ASSET_NAME}")
-  if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
-    local item
-    IFS=',' read -r -a mirrors <<< "$MCBOT_GITHUB_MIRRORS"
-    for item in "${mirrors[@]}"; do
-      item="${item%/}"
-      [[ -n "$item" ]] && candidates=("$item/${REPO}/releases/download/${RELEASE_API_TAG}/${ASSET_NAME}" "${candidates[@]}")
-    done
-  fi
-  for candidate in "${candidates[@]}"; do
+  local candidate
+  while IFS= read -r candidate; do
     valid_https_url "$candidate" || continue
     info "下载部署包：$candidate"
     if curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 10 --max-time 180 \
@@ -157,7 +228,7 @@ download_asset() {
       return 0
     fi
     warn "下载失败，尝试下一个地址"
-  done
+  done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${ASSET_NAME}")
   return 1
 }
 

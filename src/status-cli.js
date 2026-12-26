@@ -375,11 +375,17 @@ async function chatConsole() {
   readlineInterface.on('close', close);
 
   await new Promise((resolve) => {
-    socket.once('close', resolve);
-    process.once('SIGINT', () => {
+    const onSigint = () => {
+      socket.off('close', onClose);
       close();
       resolve();
-    });
+    };
+    const onClose = () => {
+      process.off('SIGINT', onSigint);
+      resolve();
+    };
+    socket.once('close', onClose);
+    process.once('SIGINT', onSigint);
   });
 }
 
@@ -391,39 +397,90 @@ function runSystemctl(action, extraArgs = []) {
   if (result.status !== 0) throw new Error(`systemctl ${action} failed`);
 }
 
-function runSystemctlCapture(action, extraArgs = []) {
-  const command = process.getuid && process.getuid() === 0 ? 'systemctl' : 'sudo';
-  const args = command === 'systemctl' ? [action, serviceName, ...extraArgs] : ['systemctl', action, serviceName, ...extraArgs];
-  const result = spawnSync(command, args, { encoding: 'utf8' });
-  return { status: result.status, stdout: result.stdout || '', stderr: result.stderr || '' };
-}
-
 function promptLine(question) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => { rl.close(); resolve(answer.trim()); });
+    let finished = false;
+    rl.once('SIGINT', () => {
+      if (finished) return;
+      finished = true;
+      rl.close();
+      process.stdout.write('\n');
+      const error = new Error('已取消输入');
+      error.cancelled = true;
+      reject(error);
+    });
+    rl.once('close', () => {
+      if (finished) return;
+      finished = true;
+      resolve(null);
+    });
+    rl.question(question, (answer) => {
+      if (finished) return;
+      finished = true;
+      rl.close();
+      resolve(answer.trim());
+    });
   });
 }
 
 function promptSecret(question) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     process.stdout.write(question);
     const stdin = process.stdin;
     const wasRaw = stdin.isRaw;
-    stdin.setRawMode(true);
+    const { StringDecoder } = require('string_decoder');
+    const decoder = new StringDecoder('utf8');
+    if (stdin.isTTY && stdin.setRawMode) stdin.setRawMode(true);
     stdin.resume();
     let value = '';
+    let inEscape = false;
+    let csiMode = false;
+    const cleanup = () => {
+      if (stdin.isTTY && stdin.setRawMode) stdin.setRawMode(Boolean(wasRaw));
+      stdin.off('data', onData);
+      stdin.pause();
+      process.stdout.write('\n');
+    };
     const onData = (chunk) => {
-      for (const code of chunk) {
-        if (code === 3 || code === 13 || code === 10) {
-          stdin.setRawMode(Boolean(wasRaw));
-          stdin.off('data', onData);
-          process.stdout.write('\n');
-          resolve(code === 3 ? '' : value);
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      for (const char of text) {
+        const code = char.codePointAt(0);
+        if (inEscape) {
+          if (!csiMode) {
+            if (char === '[' || char === 'O') {
+              csiMode = true;
+            } else {
+              inEscape = false;
+            }
+          } else if (code >= 0x40 && code <= 0x7e) {
+            inEscape = false;
+            csiMode = false;
+          }
+          continue;
+        }
+        if (code === 0x1b) {
+          inEscape = true;
+          csiMode = false;
+          continue;
+        }
+        if (code === 3) {
+          cleanup();
+          const error = new Error('已取消配置编辑');
+          error.cancelled = true;
+          reject(error);
           return;
         }
-        if (code === 127 || code === 8) { value = value.slice(0, -1); continue; }
-        if (code >= 32) value += String.fromCharCode(code);
+        if (code === 13 || code === 10) {
+          cleanup();
+          resolve(value);
+          return;
+        }
+        if (code === 127 || code === 8) {
+          value = Array.from(value).slice(0, -1).join('');
+          continue;
+        }
+        if (code >= 32) value += char;
       }
     };
     stdin.on('data', onData);
@@ -442,75 +499,158 @@ function configAdminRequest(request) {
   return response;
 }
 
-function printConfigSummary(values, passwordConfigured) {
-  process.stdout.write(`服务器：${values.MC_SERVER_NAME || '-'}\n`);
-  process.stdout.write(`地址：${values.MC_HOST || '-'}:${values.MC_PORT || '-'}\n`);
-  process.stdout.write(`用户名：${values.MC_USERNAME || '-'}\n`);
-  process.stdout.write(`认证：${values.MC_AUTH || '-'}\n`);
-  process.stdout.write(`协议：${values.MC_VERSION || 'auto'}\n`);
-  process.stdout.write(`插件密码：${passwordConfigured ? '已配置' : '未配置'}\n`);
+function readServiceState() {
+  const query = (action) => {
+    const result = spawnSync('systemctl', [action, serviceName], { encoding: 'utf8' });
+    if (result.error) return 'unknown';
+    return (result.stdout || result.stderr || '').trim() || 'unknown';
+  };
+  return { active: query('is-active'), enabled: query('is-enabled') };
 }
+
+const BASIC_CONFIG_FIELDS = [
+  { key: 'MC_HOST', label: '服务器地址' },
+  { key: 'MC_PORT', label: '服务器端口', fallback: '25565' },
+  { key: 'MC_USERNAME', label: '机器人用户名' },
+  { key: 'MC_AUTH', label: '认证模式 (offline/microsoft)', fallback: 'offline', normalize: (v) => v.toLowerCase() },
+  { key: 'MC_VERSION', label: '协议版本 (auto 自动探测)', display: (v) => v || 'auto' },
+  { key: 'MC_SERVER_NAME', label: '服务器名称' },
+  { key: 'MC_LOGIN_PASSWORD', label: '插件登录密码', secret: true }
+];
+
+const ADVANCED_CONFIG_FIELDS = [
+  { key: 'MC_LOGIN_COMMAND', label: '登录命令', fallback: '/l' },
+  { key: 'MC_LOGIN_DELAY_SECONDS', label: '登录延迟 (秒)', fallback: '3' },
+  { key: 'MC_RECONNECT_INITIAL_SECONDS', label: '初始重连 (秒)', fallback: '5' },
+  { key: 'MC_RECONNECT_MAX_SECONDS', label: '最大重连 (秒)', fallback: '300' },
+  { key: 'MC_RECONNECT_JITTER_SECONDS', label: '重连抖动 (秒)', fallback: '3' },
+  { key: 'MC_STATUS_INTERVAL_SECONDS', label: '状态刷新 (秒)', fallback: '3' },
+  { key: 'MC_ANTIAFK', label: 'Anti-AFK (true/false)', fallback: 'true' },
+  { key: 'MC_ANTIAFK_INTERVAL_SECONDS', label: 'Anti-AFK 间隔 (秒)', fallback: '45' },
+  { key: 'MC_PHYSICS_ENABLED', label: '物理模拟 (反作弊服建议 false)', fallback: 'false' }
+];
 
 async function editConfigMenu() {
   const current = configAdminRequest({ action: 'get' });
-  const old = current.values;
-  printConfigSummary(old, current.passwordConfigured);
-  const value = async (key, label, fallback = '') => (await promptLine(`${label} [${old[key] || fallback}]：`)) || old[key] || fallback;
-  const values = {};
-  values.MC_HOST = await value('MC_HOST', '服务器地址');
-  values.MC_PORT = await value('MC_PORT', '服务器端口', '25565');
-  values.MC_USERNAME = await value('MC_USERNAME', '机器人用户名');
-  values.MC_AUTH = (await value('MC_AUTH', '认证模式', 'offline')).toLowerCase();
-  values.MC_VERSION = await value('MC_VERSION', '协议版本（auto 表示自动探测）', '');
-  values.MC_SERVER_NAME = await value('MC_SERVER_NAME', '服务器名称', values.MC_HOST);
-  values.MC_LOGIN_DELAY_SECONDS = await value('MC_LOGIN_DELAY_SECONDS', '登录延迟秒数', '3');
-  values.MC_LOGIN_COMMAND = await value('MC_LOGIN_COMMAND', '登录命令', '/l');
-  values.MC_RECONNECT_INITIAL_SECONDS = await value('MC_RECONNECT_INITIAL_SECONDS', '初始重连秒数', '5');
-  values.MC_RECONNECT_MAX_SECONDS = await value('MC_RECONNECT_MAX_SECONDS', '最大重连秒数', '300');
-  values.MC_RECONNECT_JITTER_SECONDS = await value('MC_RECONNECT_JITTER_SECONDS', '重连随机抖动秒数', '3');
-  values.MC_STATUS_INTERVAL_SECONDS = await value('MC_STATUS_INTERVAL_SECONDS', '状态刷新间隔秒数', '3');
-  values.MC_ANTIAFK = await value('MC_ANTIAFK', 'Anti-AFK [true/false]', 'true');
-  values.MC_ANTIAFK_INTERVAL_SECONDS = await value('MC_ANTIAFK_INTERVAL_SECONDS', 'Anti-AFK 间隔秒数', '45');
-  const password = await promptSecret('新服务器插件密码（回车保留，输入 CLEAR 清除）：');
-  const passwordAction = password === 'CLEAR' ? 'clear' : password ? 'set' : undefined;
-  const request = { action: 'update', values };
-  if (passwordAction) { request.passwordAction = passwordAction; if (passwordAction === 'set') request.password = password; }
-  const result = configAdminRequest(request);
-  process.stdout.write('配置已保存，正在重启服务使修改立即生效。\n');
-  try {
-    runSystemctl('restart');
-    process.stdout.write('服务已重启。\n');
-  } catch (error) {
-    process.stderr.write(`[mcbot] 配置已保存，但服务重启失败：${error.message}\n请执行 sudo systemctl restart minecraft-bot.service\n`);
-  }
-  return result;
-}
+  const draft = { ...current.values };
+  let passwordConfigured = Boolean(current.passwordConfigured);
+  let passwordAction;
+  let newPassword = '';
+  let dirty = false;
+  let showAdvanced = false;
 
-function printServiceSummary() {
-  const active = runSystemctlCapture('is-active');
-  const enabled = runSystemctlCapture('is-enabled');
-  process.stdout.write(`systemd 运行状态：${(active.stdout || active.stderr).trim() || 'unknown'}\n`);
-  process.stdout.write(`开机自启状态：${(enabled.stdout || enabled.stderr).trim() || 'unknown'}\n`);
-  printOnce();
-}
-
-async function serviceMenu() {
   while (true) {
-    process.stdout.write('\n服务启停菜单\n1. 查看服务状态\n2. 开启服务\n3. 停止/中止服务\n4. 重启服务\n0. 返回\n');
-    const choice = await promptLine('请选择：');
+    const fields = showAdvanced ? [...BASIC_CONFIG_FIELDS, ...ADVANCED_CONFIG_FIELDS] : BASIC_CONFIG_FIELDS;
+    process.stdout.write(`\n${paint('1;36', '编辑配置')}${dirty ? paint('33', '（有未保存修改）') : ''}\n`);
+    fields.forEach((field, idx) => {
+      let shown;
+      if (field.secret) {
+        if (passwordAction === 'set') shown = paint('33', '已修改（待保存）');
+        else if (passwordAction === 'clear') shown = paint('33', '将清除（待保存）');
+        else shown = passwordConfigured ? '已配置' : '未配置';
+      } else {
+        const raw = draft[field.key] ?? '';
+        shown = field.display ? field.display(raw) : (raw || field.fallback || '-');
+      }
+      process.stdout.write(`  ${String(idx + 1).padStart(2, ' ')}. ${field.label}：${shown}\n`);
+    });
+    const advHint = showAdvanced ? 'a 收起高级项' : 'a 展开高级项';
+    process.stdout.write(`  ${paint('90', `[编号修改 | ${advHint} | s 保存并重启 | 0 取消返回]`)}\n`);
+
+    let input;
     try {
-      if (choice === '0') return;
-      if (choice === '1') printServiceSummary();
-      else if (choice === '2') { runSystemctl('start'); process.stdout.write('服务启动命令已执行。\n'); }
-      else if (choice === '3') { runSystemctl('stop'); process.stdout.write('服务停止命令已执行。\n'); }
-      else if (choice === '4') { runSystemctl('restart'); process.stdout.write('服务重启命令已执行。\n'); }
-      else process.stdout.write('无效选项。\n');
-    } catch (error) { process.stderr.write(`[mcbot] ${error.message}\n`); }
+      input = await promptLine('配置> ');
+    } catch (error) {
+      if (error.cancelled) { process.stdout.write('已取消配置编辑。\n'); return; }
+      throw error;
+    }
+    if (input === null || input === '0' || input.toLowerCase() === 'q') {
+      if (dirty) process.stdout.write('已放弃未保存的修改。\n');
+      return;
+    }
+    if (input.toLowerCase() === 'a') {
+      showAdvanced = !showAdvanced;
+      continue;
+    }
+    if (input.toLowerCase() === 's') {
+      if (!dirty) {
+        process.stdout.write('未作修改。\n');
+        return;
+      }
+      const request = { action: 'update', values: draft };
+      if (passwordAction) {
+        request.passwordAction = passwordAction;
+        if (passwordAction === 'set') request.password = newPassword;
+      }
+      const result = configAdminRequest(request);
+      process.stdout.write('配置已保存，正在重启服务...\n');
+      try {
+        runSystemctl('restart');
+        process.stdout.write('服务已重启。\n');
+      } catch (error) {
+        process.stderr.write(`[mcbot] 配置已保存，但服务重启失败：${error.message}\n请执行 sudo systemctl restart ${serviceName}\n`);
+      }
+      return result;
+    }
+
+    const index = Number(input);
+    if (!Number.isInteger(index) || index < 1 || index > fields.length) {
+      process.stdout.write('无效选项。\n');
+      continue;
+    }
+    const field = fields[index - 1];
+    try {
+      if (field.secret) {
+        const pwd = await promptSecret('新插件密码（回车保留，输入 CLEAR 清除）：');
+        if (pwd === 'CLEAR') {
+          passwordAction = 'clear';
+          newPassword = '';
+          passwordConfigured = false;
+          dirty = true;
+        } else if (pwd) {
+          passwordAction = 'set';
+          newPassword = pwd;
+          passwordConfigured = true;
+          dirty = true;
+        }
+      } else {
+        const cur = draft[field.key] || field.fallback || '';
+        const next = await promptLine(`${field.label} [${cur || '-'}]：`);
+        if (next !== null && next !== '') {
+          draft[field.key] = field.normalize ? field.normalize(next) : next;
+          dirty = true;
+        }
+      }
+    } catch (error) {
+      if (error.cancelled) process.stdout.write('已取消该项修改。\n');
+      else throw error;
+    }
   }
+}
+
+function printCompactHeader() {
+  const svc = readServiceState();
+  const status = readStatus();
+  const addr = status.serverAddress || (status.host ? `${status.host}:${status.port || 25565}` : '-');
+  const latency = status.latencyMs == null ? '-' : `${status.latencyMs}ms`;
+  const players = status.onlinePlayers == null ? '-' : `${status.onlinePlayers}人`;
+  const svcBadge = svc.active === 'active' ? paint('32', svc.active) : paint('31', svc.active);
+
+  process.stdout.write(`\n${paint('1;36', 'Mineflayer 机器人')}  状态: ${statusLabel(status.status)}  服务: ${svcBadge} (${svc.enabled})\n`);
+  process.stdout.write(`用户: ${valueOrDash(status.botUsername)} | 地址: ${addr} | 延迟: ${latency} | 在线: ${players}\n`);
+  if (status.kickedReason) process.stdout.write(`${paint('31', `踢出: ${status.kickedReason}`)}\n`);
+  else if (status.lastError) process.stdout.write(`${paint('31', `错误: ${status.lastError}`)}\n`);
+  return svc;
 }
 
 async function uninstallMenu() {
-  const confirm = await promptLine('卸载将停止服务并删除程序、配置、状态和认证缓存。输入 UNINSTALL 确认：');
+  let confirm;
+  try {
+    confirm = await promptLine('卸载将停止服务并删除程序、配置、状态和认证缓存。输入 UNINSTALL 确认：');
+  } catch (error) {
+    if (error.cancelled) { process.stdout.write('已取消卸载。\n'); return; }
+    throw error;
+  }
   if (confirm !== 'UNINSTALL') { process.stdout.write('已取消卸载。\n'); return; }
   const script = '/usr/local/sbin/mcbot-uninstall';
   const command = process.getuid && process.getuid() === 0 ? script : 'sudo';
@@ -522,29 +662,46 @@ async function uninstallMenu() {
 
 async function mainMenu() {
   while (true) {
-    printServiceSummary();
-    process.stdout.write('\n主菜单\n1. 进入对话\n2. 服务启停\n3. 编辑服务器配置\n4. 查看服务日志\n5. 卸载\n0. 退出\n');
-    const choice = await promptLine('请选择：');
+    const svc = printCompactHeader();
+    const isRunning = svc.active === 'active';
+    const toggleLabel = isRunning ? '停止服务' : '启动服务';
+    process.stdout.write(
+      `  1. 进入对话    2. 详细状态    3. 编辑配置\n` +
+      `  4. 查看日志    5. ${toggleLabel}    6. 重启服务\n` +
+      `  7. 卸载        0. 退出        ${paint('90', '(回车刷新)')}\n`
+    );
+    let choice;
     try {
-      if (choice === '0') return;
+      choice = await promptLine('请选择> ');
+    } catch (error) {
+      if (error.cancelled) return;
+      throw error;
+    }
+    if (choice === null || choice === '0' || choice.toLowerCase() === 'q') return;
+    if (choice === '') continue;
+    try {
       if (choice === '1') await chatConsole();
-      else if (choice === '2') await serviceMenu();
+      else if (choice === '2') printOnce();
       else if (choice === '3') await editConfigMenu();
       else if (choice === '4') followLogsBlocking();
-      else if (choice === '5') await uninstallMenu();
+      else if (choice === '5') {
+        const action = isRunning ? 'stop' : 'start';
+        runSystemctl(action);
+        process.stdout.write(isRunning ? '服务已停止。\n' : '服务已启动。\n');
+      } else if (choice === '6') {
+        runSystemctl('restart');
+        process.stdout.write('服务已重启。\n');
+      } else if (choice === '7') await uninstallMenu();
       else process.stdout.write('无效选项。\n');
-    } catch (error) { process.stderr.write(`[mcbot] ${error.message}\n`); }
+    } catch (error) {
+      if (!error.cancelled) process.stderr.write(`[mcbot] ${error.message}\n`);
+    }
   }
 }
 
+
 function serviceCommand(action) {
-  const result = spawnSync('systemctl', [action, serviceName], { stdio: 'inherit' });
-  if (result.error) {
-    process.stderr.write(`无法执行 systemctl：${result.error.message}\n`);
-    process.exitCode = 1;
-  } else if (result.status !== 0) {
-    process.exitCode = result.status || 1;
-  }
+  runSystemctl(action);
 }
 
 function followLogs() {
@@ -560,8 +717,14 @@ function followLogs() {
 }
 
 function followLogsBlocking() {
-  const result = spawnSync('journalctl', ['-u', serviceName, '-f', '--no-pager'], { stdio: 'inherit' });
-  if (result.error) throw result.error;
+  const ignoreSigint = () => {};
+  process.on('SIGINT', ignoreSigint);
+  try {
+    const result = spawnSync('journalctl', ['-u', serviceName, '-f', '--no-pager'], { stdio: 'inherit' });
+    if (result.error) throw result.error;
+  } finally {
+    process.off('SIGINT', ignoreSigint);
+  }
 }
 
 async function main() {

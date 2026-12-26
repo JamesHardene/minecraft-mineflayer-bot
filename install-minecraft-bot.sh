@@ -13,7 +13,9 @@ SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME"
 
 NO_START=0
 HOST_ARG=''
+HOST_ARG_SET=0
 PORT_ARG=''
+PORT_ARG_SET=0
 USERNAME_ARG=''
 USERNAME_ARG_SET=0
 AUTH_ARG=''
@@ -23,6 +25,7 @@ VERSION_ARG_SET=0
 PASSWORD_ARG=''
 PASSWORD_ARG_SET=0
 SERVER_NAME_ARG=''
+SERVER_NAME_ARG_SET=0
 
 info() { printf '[mcbot] %s\n' "$*"; }
 warn() { printf '[mcbot] 警告：%s\n' "$*" >&2; }
@@ -56,11 +59,13 @@ while (($# > 0)); do
     --host)
       (($# >= 2)) || die "--host 需要参数"
       HOST_ARG=$2
+      HOST_ARG_SET=1
       shift 2
       ;;
     --port)
       (($# >= 2)) || die "--port 需要参数"
       PORT_ARG=$2
+      PORT_ARG_SET=1
       shift 2
       ;;
     --username)
@@ -95,6 +100,7 @@ while (($# > 0)); do
     --server-name)
       (($# >= 2)) || die "--server-name 需要参数"
       SERVER_NAME_ARG=$2
+      SERVER_NAME_ARG_SET=1
       shift 2
       ;;
     --no-start)
@@ -112,6 +118,17 @@ while (($# > 0)); do
 done
 
 [[ "$(id -u)" -eq 0 ]] || die "请使用 root 或 sudo 运行此脚本"
+if [[ "$HOST_ARG_SET" -eq 1 ]]; then
+  [[ -n "$HOST_ARG" ]] || die '--host 不能为空'
+  [[ "$HOST_ARG" != *$'\n'* && "$HOST_ARG" != *$'\r'* ]] || die '--host 不能包含换行或回车'
+fi
+if [[ "$PORT_ARG_SET" -eq 1 ]]; then
+  [[ "$PORT_ARG" =~ ^[0-9]+$ && "$PORT_ARG" -ge 1 && "$PORT_ARG" -le 65535 ]] || die '--port 必须是 1 到 65535 的整数'
+fi
+if [[ "$SERVER_NAME_ARG_SET" -eq 1 ]]; then
+  [[ -n "$SERVER_NAME_ARG" ]] || die '--server-name 不能为空'
+  [[ "$SERVER_NAME_ARG" != *$'\n'* && "$SERVER_NAME_ARG" != *$'\r'* ]] || die '--server-name 不能包含换行或回车'
+fi
 if [[ "$AUTH_ARG_SET" -eq 1 ]]; then
   AUTH_ARG=${AUTH_ARG,,}
   [[ "$AUTH_ARG" == 'offline' || "$AUTH_ARG" == 'microsoft' ]] || die '--auth/--offline 只能是 offline 或 microsoft'
@@ -146,6 +163,17 @@ required_sources=(
 for source in "${required_sources[@]}"; do
   [[ -f "$SCRIPT_DIR/$source" ]] || die "缺少源文件：$SCRIPT_DIR/$source"
 done
+
+command -v systemctl >/dev/null 2>&1 || die '找不到 systemctl；请在使用 systemd 的 Debian 主机上运行'
+command -v useradd >/dev/null 2>&1 || die '找不到 useradd'
+command -v usermod >/dev/null 2>&1 || die '找不到 usermod'
+command -v groupadd >/dev/null 2>&1 || die '找不到 groupadd'
+command -v getent >/dev/null 2>&1 || die '找不到 getent'
+
+if systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
+  info "停止已有 $SERVICE_NAME 以便安全更新 Node.js 和依赖"
+  systemctl stop "$SERVICE_NAME" || true
+fi
 
 APT_UPDATED=0
 apt_install() {
@@ -238,17 +266,6 @@ NODE_VERSION=$($NODE_EXEC_PATH --version 2>/dev/null || true)
 [[ -n "$NODE_VERSION" ]] || die '无法读取 Node.js 版本'
 info "使用 Node.js $NODE_VERSION（$NODE_EXEC_PATH）和 npm $NPM_VERSION（$NPM_BIN）"
 
-command -v systemctl >/dev/null 2>&1 || die '找不到 systemctl；请在使用 systemd 的 Debian 主机上运行'
-command -v useradd >/dev/null 2>&1 || die '找不到 useradd'
-command -v usermod >/dev/null 2>&1 || die '找不到 usermod'
-command -v groupadd >/dev/null 2>&1 || die '找不到 groupadd'
-command -v getent >/dev/null 2>&1 || die '找不到 getent'
-
-if systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
-  info "停止已有 $SERVICE_NAME 以便安全更新 Node.js 和依赖"
-  systemctl stop "$SERVICE_NAME" || true
-fi
-
 if ! getent group "$SERVICE_GROUP" >/dev/null; then
   groupadd --system "$SERVICE_GROUP"
 fi
@@ -268,7 +285,6 @@ install -d -o root -g root -m 0755 "$APP_DIR" "$APP_DIR/src" "$APP_DIR/deploy"
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0755 "$DATA_DIR"
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 "$DATA_DIR/auth"
 install -d -o root -g "$SERVICE_GROUP" -m 0750 "$CONFIG_DIR"
-install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 "$DATA_DIR/auth"
 
 for source in "${required_sources[@]}"; do
   destination="$APP_DIR/$source"
@@ -442,11 +458,11 @@ chmod 0644 "$APP_DIR/.network.env"
 install_npm_dependencies() {
   local npm_action=$1
   local registry
-  local attempted=''
+  local -A attempted=()
   local succeeded=0
   for registry in "$NPM_REGISTRY" "${NPM_AVAILABLE_REGISTRIES[@]}"; do
-    [[ -n "$registry" && "$registry" != "$attempted" ]] || continue
-    attempted=$registry
+    [[ -n "$registry" && -z "${attempted[$registry]:-}" ]] || continue
+    attempted["$registry"]=1
     NPM_REGISTRY=$registry
     write_npmrc
     info "使用 npm registry 安装依赖：$registry"
@@ -483,8 +499,7 @@ if ! (cd "$APP_DIR" && "$NPM_BIN" --userconfig "$APP_DIR/.npmrc" ls mineflayer -
 fi
 
 chown -R root:"$SERVICE_GROUP" "$APP_DIR/node_modules"
-find "$APP_DIR/node_modules" -type d -exec chmod 0755 {} +
-find "$APP_DIR/node_modules" -type f -exec chmod 0644 {} +
+chmod -R a+rX,go-w "$APP_DIR/node_modules"
 
 write_env_value() {
   local key=$1
@@ -568,9 +583,9 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
   if [[ -t 0 ]]; then
     [[ -n "$HOST_VALUE" ]] || read -r -p 'Minecraft 服务器地址：' HOST_VALUE
     [[ -n "$USERNAME_VALUE" ]] || read -r -p '机器人账号名或 Microsoft 账号：' USERNAME_VALUE
-    if [[ -z "$PORT_ARG" && -z "${MC_PORT:-}" ]]; then read -r -p '端口 [25565]：' PORT_VALUE; PORT_VALUE=${PORT_VALUE:-25565}; fi
-    if [[ -z "$AUTH_ARG" && -z "${MC_AUTH:-}" ]]; then read -r -p '认证模式 [offline/microsoft]（默认 offline）：' AUTH_VALUE; AUTH_VALUE=${AUTH_VALUE:-offline}; fi
-    if [[ -z "$SERVER_NAME_VALUE" ]]; then read -r -p '服务器名称（默认使用地址）：' SERVER_NAME_VALUE; fi
+    if [[ "$PORT_ARG_SET" -eq 0 && -z "${MC_PORT:-}" ]]; then read -r -p '端口 [25565]：' PORT_VALUE; PORT_VALUE=${PORT_VALUE:-25565}; fi
+    if [[ "$AUTH_ARG_SET" -eq 0 && -z "${MC_AUTH:-}" ]]; then read -r -p '认证模式 [offline/microsoft]（默认 offline）：' AUTH_VALUE; AUTH_VALUE=${AUTH_VALUE:-offline}; fi
+    if [[ "$SERVER_NAME_ARG_SET" -eq 0 && -z "$SERVER_NAME_VALUE" ]]; then read -r -p '服务器名称（默认使用地址）：' SERVER_NAME_VALUE; fi
   fi
 
   [[ -n "$HOST_VALUE" ]] || die '缺少服务器地址；请使用 --host 或交互式输入'
@@ -600,6 +615,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_STATUS_INTERVAL_SECONDS '3'
     write_env_value MC_ANTIAFK 'true'
     write_env_value MC_ANTIAFK_INTERVAL_SECONDS '45'
+    write_env_value MC_PHYSICS_ENABLED 'false'
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
     write_env_value MCBOT_STATUS_FILE "$DATA_DIR/status.json"
     write_env_value MCBOT_CONTROL_SOCKET '/run/minecraft-bot/control.sock'
@@ -610,6 +626,20 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 else
   grep -Eq '^MC_HOST=' "$CONFIG_FILE" || die "$CONFIG_FILE 缺少 MC_HOST"
   grep -Eq '^MC_USERNAME=' "$CONFIG_FILE" || die "$CONFIG_FILE 缺少 MC_USERNAME"
+  if [[ "$HOST_ARG_SET" -eq 1 ]]; then
+    validate_single_line "$HOST_ARG"
+    update_env_key "$CONFIG_FILE" MC_HOST "$HOST_ARG"
+    info '已按明确参数更新 MC_HOST'
+  fi
+  if [[ "$PORT_ARG_SET" -eq 1 ]]; then
+    update_env_key "$CONFIG_FILE" MC_PORT "$PORT_ARG"
+    info "已按明确参数更新 MC_PORT=$PORT_ARG"
+  fi
+  if [[ "$SERVER_NAME_ARG_SET" -eq 1 ]]; then
+    validate_single_line "$SERVER_NAME_ARG"
+    update_env_key "$CONFIG_FILE" MC_SERVER_NAME "$SERVER_NAME_ARG"
+    info '已按明确参数更新 MC_SERVER_NAME'
+  fi
   if [[ "$USERNAME_ARG_SET" -eq 1 ]]; then
     [[ -n "$USERNAME_ARG" ]] || die '--username 不能为空'
     validate_single_line "$USERNAME_ARG"
@@ -649,6 +679,9 @@ else
   fi
   if ! grep -q '^MCBOT_CONTROL_MAX_TEXT=' "$CONFIG_FILE"; then
     printf '\nMCBOT_CONTROL_MAX_TEXT="256"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_PHYSICS_ENABLED=' "$CONFIG_FILE"; then
+    printf 'MC_PHYSICS_ENABLED="false"\n' >> "$CONFIG_FILE"
   fi
 
   info "保留已有配置文件：$CONFIG_FILE"

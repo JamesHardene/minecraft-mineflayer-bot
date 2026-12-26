@@ -10,7 +10,7 @@ const editableKeys = [
   'MC_HOST', 'MC_PORT', 'MC_USERNAME', 'MC_AUTH', 'MC_VERSION', 'MC_SERVER_NAME',
   'MC_LOGIN_DELAY_SECONDS', 'MC_LOGIN_COMMAND', 'MC_RECONNECT_INITIAL_SECONDS',
   'MC_RECONNECT_MAX_SECONDS', 'MC_RECONNECT_JITTER_SECONDS', 'MC_STATUS_INTERVAL_SECONDS',
-  'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS'
+  'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS', 'MC_PHYSICS_ENABLED'
 ];
 const pathKeys = new Set([
   'MCBOT_DATA_DIR', 'MCBOT_STATUS_FILE', 'MCBOT_CONTROL_SOCKET', 'MCBOT_CONTROL_MAX_TEXT',
@@ -65,26 +65,89 @@ function validate(values) {
   values.MC_STATUS_INTERVAL_SECONDS = integer('MC_STATUS_INTERVAL_SECONDS', values.MC_STATUS_INTERVAL_SECONDS || '3', 1, 60);
   values.MC_ANTIAFK_INTERVAL_SECONDS = integer('MC_ANTIAFK_INTERVAL_SECONDS', values.MC_ANTIAFK_INTERVAL_SECONDS || '45', 10, 3600);
   values.MC_ANTIAFK = boolean('MC_ANTIAFK', values.MC_ANTIAFK === undefined ? 'true' : values.MC_ANTIAFK);
+  values.MC_PHYSICS_ENABLED = boolean('MC_PHYSICS_ENABLED', values.MC_PHYSICS_ENABLED === undefined ? 'false' : values.MC_PHYSICS_ENABLED);
   const command = String(values.MC_LOGIN_COMMAND || '/l').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(command)) fail('MC_LOGIN_COMMAND must be a short slash command');
   values.MC_LOGIN_COMMAND = command;
 }
-function writeAtomic(values) {
-  let lock;
+const lockStaleMs = 60000;
+
+function isLockStale() {
   try {
-    lock = fs.openSync(lockFile, 'wx', 0o600);
-  } catch (error) {
-    if (error.code === 'EEXIST') fail('配置文件正在被其他操作修改，请稍后重试');
-    throw error;
-  }
-  try {
-    const lines = [];
-    const keys = new Set(Object.keys(values));
-    for (const key of keys) {
-      if (pathKeys.has(key) || editableKeys.includes(key) || key === 'MC_LOGIN_PASSWORD') lines.push(`${key}=${quoteEnv(values[key])}`);
+    const content = fs.readFileSync(lockFile, 'utf8').trim();
+    const pid = Number(content.split(/\s+/)[0]);
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (error) {
+        if (error.code === 'ESRCH') return true;
+        return false;
+      }
     }
+    const stat = fs.statSync(lockFile);
+    return Date.now() - stat.mtimeMs > lockStaleMs;
+  } catch (error) {
+    return error.code === 'ENOENT';
+  }
+}
+
+function acquireLock() {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeSync(fd, `${process.pid}\n`);
+      return fd;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (attempt === 0 && isLockStale()) {
+        try { fs.unlinkSync(lockFile); } catch {}
+        continue;
+      }
+      fail('配置文件正在被其他操作修改，请稍后重试');
+    }
+  }
+  fail('配置文件正在被其他操作修改，请稍后重试');
+}
+
+function renderEnvContent(values, originalContent) {
+  const managedKeys = new Set([...editableKeys, ...pathKeys, 'MC_LOGIN_PASSWORD']);
+  const written = new Set();
+  const output = [];
+  for (const raw of String(originalContent || '').split(/\r?\n/)) {
+    const match = raw.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)=/);
+    if (!match) {
+      output.push(raw);
+      continue;
+    }
+    const key = match[1];
+    if (!managedKeys.has(key)) {
+      output.push(raw);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(values, key)) {
+      if (!written.has(key)) {
+        output.push(`${key}=${quoteEnv(values[key])}`);
+        written.add(key);
+      }
+    }
+  }
+  while (output.length > 0 && output[output.length - 1] === '') output.pop();
+  for (const key of Object.keys(values)) {
+    if (managedKeys.has(key) && !written.has(key)) {
+      output.push(`${key}=${quoteEnv(values[key])}`);
+      written.add(key);
+    }
+  }
+  return `${output.join('\n')}\n`;
+}
+
+function writeAtomic(values, originalContent) {
+  const lock = acquireLock();
+  try {
+    const content = renderEnvContent(values, originalContent);
     const temp = `${configFile}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o640 });
+    fs.writeFileSync(temp, content, { encoding: 'utf8', mode: 0o640 });
     try {
       const group = require('child_process').execFileSync('getent', ['group', serviceGroup], { encoding: 'utf8' }).trim().split(':')[2];
       if (group) fs.chownSync(temp, 0, Number(group));
@@ -106,7 +169,8 @@ function response(values) {
 function main(request) {
   if (!request || !['get', 'update'].includes(request.action)) fail('action must be get or update');
   if (!fs.existsSync(configFile)) fail(`config file does not exist: ${configFile}`);
-  const values = parseEnv(fs.readFileSync(configFile, 'utf8'));
+  const originalContent = fs.readFileSync(configFile, 'utf8');
+  const values = parseEnv(originalContent);
   if (request.action === 'get') return response(values);
   const input = request.values;
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('values must be an object');
@@ -122,7 +186,7 @@ function main(request) {
     delete values.MC_LOGIN_PASSWORD;
   }
   validate(values);
-  writeAtomic(values);
+  writeAtomic(values, originalContent);
   return response(values);
 }
 let input = '';
