@@ -178,27 +178,27 @@ mcbot once         单次打印状态，适合脚本和 SSH 查看
 mcbot say "你好"   让机器人在 Minecraft 聊天频道发言
 mcbot command list 发送 Minecraft 指令 `/list`
 mcbot chat         进入持续聊天/指令控制台
-mcbot start        启动 systemd 服务（权限不足时加 sudo）
-mcbot stop         停止 systemd 服务（权限不足时加 sudo）
-mcbot restart      重启 systemd 服务（权限不足时加 sudo）
+mcbot start        启动 systemd 服务（非 root 自动调用 sudo）
+mcbot stop         停止 systemd 服务（非 root 自动调用 sudo）
+mcbot restart      重启 systemd 服务（非 root 自动调用 sudo）
 mcbot logs         跟踪服务日志（权限不足时加 sudo）
 mcbot help         查看命令帮助
 ```
 
-直接输入 `mcbot` 时的菜单：
+直接输入 `mcbot` 时的主菜单（顶部显示 2 行紧凑状态头，回车刷新，`0`/`q`/`Ctrl+C` 退出）：
 
 ```text
-1. 进入对话
-2. 服务启停
-3. 编辑服务器配置
-4. 查看服务日志
-5. 卸载
-0. 退出
+  1. 进入对话    2. 详细状态    3. 编辑配置
+  4. 查看日志    5. 启动/停止服务    6. 重启服务
+  7. 卸载        0. 退出        (回车刷新)
 ```
 
-菜单 1 同时支持普通聊天和 Minecraft 指令：普通文本直接发送，`/` 开头的内容作为 Minecraft 指令发送。菜单 2 提供查看服务状态、开启、停止/中止和重启。菜单 3 可编辑服务器连接和登录配置，保存后会自动重启服务。停止使用 systemd 的优雅停止流程，不是强制杀进程。
+- 菜单 1 同时支持普通聊天和 Minecraft 指令：普通文本直接发送，`/` 开头的内容作为 Minecraft 指令发送。
+- 菜单 2 打印完整状态面板（等同 `mcbot once`）；菜单 4 跟踪服务日志（按 `Ctrl+C` 返回主菜单）。
+- 菜单 5 按当前运行状态动态显示「停止服务」或「启动服务」，菜单 6 重启服务；停止使用 systemd 的优雅停止流程，不是强制杀进程。
+- 菜单 3 为按编号点选修改：默认显示 7 个常用连接与登录项，按 `a` 展开/收起高级项，按 `s` 保存并自动重启服务，按 `0`/`q`/`Ctrl+C` 取消并放弃未保存修改。
 
-这是单服务器模式，唯一运行配置文件是 `/etc/minecraft-bot/minecraft-bot.env`。菜单 3 可以修改服务器地址、端口、机器人用户名、认证模式、协议版本、服务器名称、登录插件密码、登录延迟、登录命令、重连和 Anti-AFK 参数。密码输入不会回显，回车保留旧密码，输入 `CLEAR` 清除密码；保存后会自动重启服务立即生效，不需要 `daemon-reload`。旧版本遗留的配置副本不会参与运行；确认不再需要后可由管理员手动清理。
+这是单服务器模式，唯一运行配置文件是 `/etc/minecraft-bot/minecraft-bot.env`。菜单 3 可修改服务器地址、端口、机器人用户名、认证模式、协议版本、服务器名称、插件登录密码，以及高级项中的登录命令、登录延迟、重连、Anti-AFK 和物理模拟（`MC_PHYSICS_ENABLED`）参数。密码输入不会回显，回车保留旧密码，输入 `CLEAR` 清除密码；保存后会自动重启服务立即生效，不需要 `daemon-reload`。旧版本遗留的配置副本不会参与运行；确认不再需要后可由管理员手动清理。
 
 ### 让机器人发言和执行 Minecraft 指令
 
@@ -337,7 +337,17 @@ sudo journalctl -u minecraft-bot.service -f
 sudo mcbot once
 ```
 
-机器人掉线后会使用带上限的指数退避重连，默认从 5 秒开始，最长 300 秒，并带少量随机抖动。服务进程收到 systemd 的停止信号时会退出；`Restart=always` 负责进程异常退出后的服务级恢复。机器人默认每 45 秒做一次轻量视角变化，可在配置中设置 `MC_ANTIAFK=false` 关闭。请确认这类挂机行为符合服务器规则；本项目不包含绕过反作弊或攻击服务器的逻辑。
+机器人掉线后会使用带上限的指数退避重连，默认从 5 秒开始，最长 300 秒，并带少量随机抖动。服务进程收到 systemd 的停止信号时会退出；`Restart=always` 负责进程异常退出后的服务级恢复。
+
+### 物理模拟与反作弊兼容性（`MC_PHYSICS_ENABLED`）
+
+纯挂机场景下，新安装和升级默认设置 `MC_PHYSICS_ENABLED=false`（禁用 Mineflayer 客户端物理模拟），并显式声明 `brand: 'vanilla'`。这样可以避免在登录插件冻结期间或高延迟环境下持续发送异常移动/视角包，从而防止触发 Matrix AntiCheat 等反作弊插件的 `Invalid packets` 踢出。
+
+- `MC_PHYSICS_ENABLED=false`（默认）：不主动发送物理移动包，同时跳过 Anti-AFK 视角转动，仅保持连接与聊天/指令收发。
+- `MC_PHYSICS_ENABLED=true`：开启物理模拟与轻量 Anti-AFK（默认每 45 秒 + 随机抖动做一次小幅视角变化，且推迟到入服登录完成后执行），可通过 `MC_ANTIAFK=false` 单独关闭 Anti-AFK。
+- 可在 `mcbot` 菜单 `3 -> a` 展开高级项直接切换 `MC_PHYSICS_ENABLED`，或在 `/etc/minecraft-bot/minecraft-bot.env` 中修改后重启服务。
+
+请确认挂机行为符合目标服务器规则；本项目不包含绕过反作弊或攻击服务器的逻辑。
 
 ### 修改配置
 
