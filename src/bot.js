@@ -685,6 +685,23 @@ function attachClientPacketHooks(currentBot) {
   let skippedInitialPlaySettings = false;
   let serverHeldSlot = 0;
   let playerLoadedSentInWorld = false;
+  let replyQueueWrapped = false;
+
+  const wrapReplyQueue = () => {
+    if (replyQueueWrapped || typeof currentBot._replyOnNextTick !== 'function') return;
+    replyQueueWrapped = true;
+    const originalReplyOnNextTick = currentBot._replyOnNextTick;
+    currentBot._replyOnNextTick = (reply) => {
+      // Keep queued teleport replies in arrival order across immediate login->respawn
+      // transitions so transaction-ordering anticheats (e.g. Matrix) see every teleport_confirm.
+      if (reply && reply.teleport) {
+        reply.teleport = false;
+      }
+      return originalReplyOnNextTick(reply);
+    };
+  };
+  wrapReplyQueue();
+  currentBot.on('inject_allowed', wrapReplyQueue);
 
   const recordPacket = (dir, name, params, extra = null) => {
     if (!config.debugPackets) return;
@@ -722,6 +739,7 @@ function attachClientPacketHooks(currentBot) {
     : client.on.bind(client);
 
   addEarlyListener('login', () => {
+    wrapReplyQueue();
     serverHeldSlot = 0;
     playerLoadedSentInWorld = false;
   });
