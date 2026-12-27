@@ -1506,6 +1506,7 @@ function attachBotEvents(currentBot) {
     if (!text) return;
     const event = {
       event: 'message',
+      time: new Date().toISOString(),
       text,
       position: typeof position === 'string' ? position : null,
       sender: typeof sender === 'string' ? sender : null,

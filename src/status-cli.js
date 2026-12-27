@@ -96,6 +96,13 @@ function formatTime(iso) {
   return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleString() : '-';
 }
 
+function formatClockTime(iso) {
+  const timestamp = iso ? Date.parse(iso) : NaN;
+  const date = Number.isFinite(timestamp) ? new Date(timestamp) : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 function statusLabel(status) {
   const labels = {
     starting: ['启动中', '33'],
@@ -309,7 +316,7 @@ async function chatConsole() {
 
   parseControlLines(socket, (message) => {
     if (message.event === 'message') {
-      writeAsyncOutput(`[Minecraft] ${message.text}`, '33');
+      writeAsyncOutput(`[${formatClockTime(message.time)}] ${message.text}`, '33');
       return;
     }
     if (message.event === 'status') {
