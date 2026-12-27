@@ -155,6 +155,7 @@ required_sources=(
   package.json
   package-lock.json
   src/ai-client.js
+  src/mc-wiki.js
   src/bot.js
   src/status-cli.js
   src/config-admin.js
@@ -609,7 +610,7 @@ check_required_files() {
   local file
   local files=(
     install-minecraft-bot.sh package.json package-lock.json
-    src/ai-client.js src/bot.js src/status-cli.js src/config-admin.js
+    src/ai-client.js src/mc-wiki.js src/bot.js src/status-cli.js src/config-admin.js
     deploy/minecraft-bot.service .env.example
   )
   for file in "${files[@]}"; do
@@ -967,6 +968,9 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_AI_ALLOWLIST ''
     write_env_value MC_AI_BLOCKLIST ''
     write_env_value MC_AI_WHISPER_REGEX ''
+    write_env_value MC_AI_WIKI_MODE 'auto'
+    write_env_value MC_AI_WIKI_BASE_URL 'https://zh.minecraft.wiki'
+    write_env_value MC_AI_WIKI_TIMEOUT_SECONDS '5'
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
     write_env_value MCBOT_STATUS_FILE "$DATA_DIR/status.json"
     write_env_value MCBOT_CONTROL_SOCKET '/run/minecraft-bot/control.sock'
@@ -1103,6 +1107,15 @@ else
   fi
   if ! grep -q '^MC_AI_BLOCKLIST=' "$CONFIG_FILE"; then
     printf 'MC_AI_BLOCKLIST=""\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_WIKI_MODE=' "$CONFIG_FILE"; then
+    printf 'MC_AI_WIKI_MODE="auto"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_WIKI_BASE_URL=' "$CONFIG_FILE"; then
+    printf 'MC_AI_WIKI_BASE_URL="https://zh.minecraft.wiki"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_WIKI_TIMEOUT_SECONDS=' "$CONFIG_FILE"; then
+    printf 'MC_AI_WIKI_TIMEOUT_SECONDS="5"\n' >> "$CONFIG_FILE"
   fi
 
   info "保留已有配置文件：$CONFIG_FILE"

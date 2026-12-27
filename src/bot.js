@@ -11,6 +11,13 @@ const {
   sendAiRequest,
   parseIncomingWhisper
 } = require('./ai-client');
+const {
+  MC_WIKI_MODES,
+  DEFAULT_WIKI_BASE_URL,
+  normalizeWikiBaseUrl,
+  extractWikiQuery,
+  searchMinecraftWiki
+} = require('./mc-wiki');
 
 const dataDir = process.env.MCBOT_DATA_DIR || '/var/lib/minecraft-bot';
 const latestSupportedVersion = mineflayer.latestSupportedVersion || '26.1';
@@ -333,7 +340,14 @@ const config = {
   aiChunkDelayMs: integerEnv('MC_AI_CHUNK_DELAY_MS', 800, 0, 5000),
   aiAllowlist: parsePlayerSetEnv('MC_AI_ALLOWLIST'),
   aiBlocklist: parsePlayerSetEnv('MC_AI_BLOCKLIST'),
-  aiWhisperRegex: validateOptionalRegex('MC_AI_WHISPER_REGEX', process.env.MC_AI_WHISPER_REGEX || '')
+  aiWhisperRegex: validateOptionalRegex('MC_AI_WHISPER_REGEX', process.env.MC_AI_WHISPER_REGEX || ''),
+  aiWikiMode: (() => {
+    const m = String(process.env.MC_AI_WIKI_MODE || 'auto').trim().toLowerCase() || 'auto';
+    if (!MC_WIKI_MODES.includes(m)) throw new Error(`MC_AI_WIKI_MODE must be one of: ${MC_WIKI_MODES.join(', ')}`);
+    return m;
+  })(),
+  aiWikiBaseUrl: normalizeWikiBaseUrl(validateOptionalUrl('MC_AI_WIKI_BASE_URL', process.env.MC_AI_WIKI_BASE_URL || DEFAULT_WIKI_BASE_URL)),
+  aiWikiTimeoutMs: secondsEnv('MC_AI_WIKI_TIMEOUT_SECONDS', 5, 2, 15)
 };
 
 if (!['offline', 'microsoft'].includes(config.auth)) {
@@ -666,6 +680,35 @@ async function requestAiReply(sender, content) {
     ? record.messages.slice(-(config.aiMaxHistory * 2))
     : [];
 
+  let effectiveSystemPrompt = config.aiSystemPrompt;
+  let wikiTitles = [];
+  const wikiIntent = extractWikiQuery(content, config.aiWikiMode);
+  if (wikiIntent) {
+    try {
+      const wikiRes = await searchMinecraftWiki(wikiIntent.query, {
+        baseUrl: config.aiWikiBaseUrl,
+        timeoutMs: config.aiWikiTimeoutMs
+      });
+      if (wikiRes && wikiRes.contextText) {
+        wikiTitles = wikiRes.pages.map((p) => p.title);
+        effectiveSystemPrompt = `${config.aiSystemPrompt}\n\n以下是从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料，请优先以这些准确信息回答玩家问题，但保持简短自然、不使用 Markdown：\n${wikiRes.contextText}`;
+        log('info', 'ai wiki context attached', {
+          sender,
+          query: wikiRes.query,
+          reason: wikiIntent.reason,
+          titles: wikiTitles,
+          cached: wikiRes.cached
+        });
+      }
+    } catch (error) {
+      log('warn', 'ai wiki lookup failed', {
+        sender,
+        query: wikiIntent.query,
+        error: error && error.message ? error.message : String(error)
+      });
+    }
+  }
+
   const messages = [
     ...history,
     { role: 'user', content: `[${sender}] ${content}` }
@@ -676,7 +719,7 @@ async function requestAiReply(sender, content) {
     apiKey: config.aiApiKey,
     protocol: config.aiProtocol,
     model: config.aiModel,
-    systemPrompt: config.aiSystemPrompt,
+    systemPrompt: effectiveSystemPrompt,
     messages,
     reasoningEffort: config.aiReasoningEffort,
     serviceTier: config.aiServiceTier,
@@ -697,7 +740,7 @@ async function requestAiReply(sender, content) {
     aiPlayerHistories.set(playerKey, { updatedAt: Date.now(), messages: nextHistory });
   }
 
-  return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed };
+  return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed, wikiTitles };
 }
 
 function handleAiWhisper(currentBot, plainText, jsonMessage) {
@@ -744,7 +787,7 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
   log('info', 'ai whisper detected', { sender: whisper.sender, content: whisper.content.slice(0, 120) });
 
   requestAiReply(whisper.sender, whisper.content)
-    .then(async ({ reply, protocol, fallbackUsed }) => {
+    .then(async ({ reply, protocol, fallbackUsed, wikiTitles }) => {
       if (stopping || bot !== currentBot || state.status !== 'online') return;
       const prefix = `${config.aiReplyCommand} ${whisper.sender} `;
       const maxChunk = Math.max(16, Math.min(config.aiMaxReplyLength, 250 - prefix.length));
@@ -762,6 +805,7 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
         command: config.aiReplyCommand,
         protocol,
         fallbackUsed,
+        wikiTitles,
         chunks: chunks.length,
         reply: reply.slice(0, 160)
       });

@@ -9,6 +9,11 @@ const {
   detectAiProvider,
   sendAiRequest
 } = require('./ai-client');
+const {
+  MC_WIKI_MODES,
+  DEFAULT_WIKI_BASE_URL,
+  normalizeWikiBaseUrl
+} = require('./mc-wiki');
 
 const configFile = '/etc/minecraft-bot/minecraft-bot.env';
 const serviceGroup = 'minecraft-bot';
@@ -26,7 +31,8 @@ const editableKeys = [
   'MC_AI_MAX_RPM', 'MC_AI_MAX_RPH', 'MC_AI_MAX_CONCURRENT',
   'MC_AI_CONTEXT_ENABLED', 'MC_AI_MAX_HISTORY', 'MC_AI_HISTORY_TTL_MINUTES',
   'MC_AI_MAX_REPLY_LENGTH', 'MC_AI_MAX_CHUNKS', 'MC_AI_CHUNK_DELAY_MS',
-  'MC_AI_ALLOWLIST', 'MC_AI_BLOCKLIST', 'MC_AI_WHISPER_REGEX'
+  'MC_AI_ALLOWLIST', 'MC_AI_BLOCKLIST', 'MC_AI_WHISPER_REGEX',
+  'MC_AI_WIKI_MODE', 'MC_AI_WIKI_BASE_URL', 'MC_AI_WIKI_TIMEOUT_SECONDS'
 ];
 const pathKeys = new Set([
   'MCBOT_DATA_DIR', 'MCBOT_STATUS_FILE', 'MCBOT_CONTROL_SOCKET', 'MCBOT_CONTROL_MAX_TEXT',
@@ -172,6 +178,21 @@ function validate(values) {
     try { new RegExp(aiRegex, 'i'); } catch (error) { fail(`MC_AI_WHISPER_REGEX is invalid: ${error.message}`); }
   }
   values.MC_AI_WHISPER_REGEX = aiRegex;
+
+  const wikiMode = String(values.MC_AI_WIKI_MODE || 'auto').trim().toLowerCase() || 'auto';
+  if (!MC_WIKI_MODES.includes(wikiMode)) {
+    fail(`MC_AI_WIKI_MODE must be one of: ${MC_WIKI_MODES.join(', ')}`);
+  }
+  values.MC_AI_WIKI_MODE = wikiMode;
+
+  const rawWikiUrl = String(values.MC_AI_WIKI_BASE_URL || DEFAULT_WIKI_BASE_URL).trim();
+  validateSingleLine('MC_AI_WIKI_BASE_URL', rawWikiUrl);
+  const wikiUrl = normalizeWikiBaseUrl(rawWikiUrl);
+  if (!/^https?:\/\//i.test(wikiUrl) || /\s/.test(wikiUrl)) {
+    fail('MC_AI_WIKI_BASE_URL must be a valid http:// or https:// URL');
+  }
+  values.MC_AI_WIKI_BASE_URL = wikiUrl;
+  values.MC_AI_WIKI_TIMEOUT_SECONDS = integer('MC_AI_WIKI_TIMEOUT_SECONDS', values.MC_AI_WIKI_TIMEOUT_SECONDS || '5', 2, 15);
 }
 
 const lockStaleMs = 60000;

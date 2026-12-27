@@ -519,6 +519,13 @@ const {
   analyzeAiUrl,
   parseIncomingWhisper
 } = require('./ai-client');
+const {
+  MC_WIKI_MODES,
+  MC_WIKI_MODE_LABELS,
+  DEFAULT_WIKI_BASE_URL,
+  normalizeWikiBaseUrl,
+  searchMinecraftWiki
+} = require('./mc-wiki');
 
 const BASIC_CONFIG_FIELDS = [
   { key: 'MC_HOST', label: '服务器地址' },
@@ -691,6 +698,9 @@ const AI_CONFIG_FIELDS = [
   { key: 'MC_AI_MAX_REPLY_LENGTH', label: '单条最大字数 (30-240)', fallback: '180' },
   { key: 'MC_AI_MAX_CHUNKS', label: '最大分段条数 (1-5)', fallback: '2' },
   { key: 'MC_AI_CHUNK_DELAY_MS', label: '分段发送间隔 (毫秒, 0-5000)', fallback: '800' },
+  { key: 'MC_AI_WIKI_MODE', label: 'Minecraft Wiki 查询模式', fallback: 'auto', kind: 'wikiMode', display: (v) => MC_WIKI_MODE_LABELS[v || 'auto'] || v },
+  { key: 'MC_AI_WIKI_BASE_URL', label: 'Minecraft Wiki 地址', fallback: DEFAULT_WIKI_BASE_URL },
+  { key: 'MC_AI_WIKI_TIMEOUT_SECONDS', label: 'Wiki 查询超时 (秒, 2-15)', fallback: '5' },
   { key: 'MC_AI_ALLOWLIST', label: '玩家白名单（逗号分隔，空=全部允许）', fallback: '', clearable: true },
   { key: 'MC_AI_BLOCKLIST', label: '玩家黑名单（逗号分隔）', fallback: '', clearable: true },
   { key: 'MC_AI_WHISPER_REGEX', label: '自定义私信匹配正则（可选）', fallback: '', clearable: true }
@@ -988,6 +998,48 @@ async function runAiWizard(draft, secretState) {
   process.stdout.write(`${paint('32', '\n向导已完成！请核对下方配置后输入 s 保存并重启服务。')}\n`);
 }
 
+async function pickWikiModeInteractive(currentValue) {
+  process.stdout.write(`\n${paint('1;36', '选择 Minecraft Wiki 查询模式')}（当前：${MC_WIKI_MODE_LABELS[currentValue || 'auto'] || currentValue}）\n`);
+  MC_WIKI_MODES.forEach((mode, idx) => {
+    process.stdout.write(`  ${idx + 1}. ${MC_WIKI_MODE_LABELS[mode]}\n`);
+  });
+  const ans = await promptLine('模式编号（回车保留）：');
+  if (!ans) return currentValue;
+  const idx = Number(ans);
+  if (Number.isInteger(idx) && idx >= 1 && idx <= MC_WIKI_MODES.length) {
+    return MC_WIKI_MODES[idx - 1];
+  }
+  if (MC_WIKI_MODES.includes(ans.toLowerCase())) return ans.toLowerCase();
+  process.stdout.write('无效编号，保持原值。\n');
+  return currentValue;
+}
+
+async function testWikiLookupInteractive(draft) {
+  const sampleDefault = '信标';
+  const q = await promptLine(`输入要查询的 Minecraft Wiki 关键词（回车测试 "${sampleDefault}"）：`);
+  const keyword = q || sampleDefault;
+  const baseUrl = normalizeWikiBaseUrl(draft.MC_AI_WIKI_BASE_URL || DEFAULT_WIKI_BASE_URL);
+  const timeoutMs = Math.max(2000, Math.min(15000, Number(draft.MC_AI_WIKI_TIMEOUT_SECONDS || 5) * 1000));
+  process.stdout.write(`正在查询 ${baseUrl}：${keyword}...\n`);
+  try {
+    const started = Date.now();
+    const res = await searchMinecraftWiki(keyword, { baseUrl, timeoutMs });
+    const elapsed = Date.now() - started;
+    if (!res.pages || res.pages.length === 0) {
+      process.stdout.write(`${paint('33', `未找到与 "${res.query}" 相关的 Wiki 词条`)}（${elapsed} ms）\n`);
+      return;
+    }
+    process.stdout.write(`${paint('1;32', `✓ 命中 ${res.pages.length} 个词条`)}（${elapsed} ms${res.cached ? '，来自缓存' : ''}）\n`);
+    res.pages.forEach((p, i) => {
+      const preview = String(p.extract || p.snippet || '').replace(/\s+/g, ' ').slice(0, 140);
+      process.stdout.write(`  ${i + 1}. ${paint('36', p.title)}  ${paint('90', p.url)}\n`);
+      if (preview) process.stdout.write(`     ${preview}${preview.length >= 140 ? '…' : ''}\n`);
+    });
+  } catch (error) {
+    process.stdout.write(`${paint('31', `✗ Wiki 查询失败：${error.message}`)}\n`);
+  }
+}
+
 async function testWhisperMatchInteractive(draft) {
   const sampleDefault = '[JamesHardener -> 我] 你好';
   const line = await promptLine(`输入一条游戏聊天记录测试私信识别（回车使用示例 "${sampleDefault}"）：`);
@@ -1055,7 +1107,7 @@ async function aiMenu() {
       const line = ` ${indexText}. ${field.label}：${shown}`;
       process.stdout.write(`${modified ? paint('1;33', line) : line}\n`);
     });
-    process.stdout.write(`  ${paint('90', '[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | p 测试私信匹配 | c 清空上下文]')}\n`);
+    process.stdout.write(`  ${paint('90', '[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | k 测试Wiki | p 测试私信 | c 清空上下文]')}\n`);
     process.stdout.write(`  ${paint('90', '[编号单项修改 | s 保存并重启 | 0 返回主菜单]')}\n`);
 
     let input;
@@ -1094,6 +1146,10 @@ async function aiMenu() {
           process.stdout.write(`${paint('33', '未能自动拉取模型列表，将进入手动输入。')}\n`);
         }
         draft.MC_AI_MODEL = await pickModelFromList(cachedModels, draft.MC_AI_MODEL || 'gpt-4o-mini');
+        continue;
+      }
+      if (lower === 'k') {
+        await testWikiLookupInteractive(draft);
         continue;
       }
       if (lower === 'p') {
@@ -1159,6 +1215,8 @@ async function aiMenu() {
         draft[field.key] = await pickEffortInteractive(draft[field.key] || '');
       } else if (field.kind === 'tier') {
         draft[field.key] = await pickServiceTierInteractive(draft[field.key] || '');
+      } else if (field.kind === 'wikiMode') {
+        draft[field.key] = await pickWikiModeInteractive(draft[field.key] || 'auto');
       } else if (field.kind === 'model') {
         if (cachedModels.length > 0) {
           draft[field.key] = await pickModelFromList(cachedModels, draft[field.key] || 'gpt-4o-mini');
@@ -1182,6 +1240,8 @@ async function aiMenu() {
             draft[field.key] = '';
           } else if (field.key === 'MC_AI_API_URL') {
             draft[field.key] = normalizeUrlInput(next);
+          } else if (field.key === 'MC_AI_WIKI_BASE_URL') {
+            draft[field.key] = normalizeWikiBaseUrl(next);
           } else {
             draft[field.key] = field.normalize ? field.normalize(next) : next;
           }
