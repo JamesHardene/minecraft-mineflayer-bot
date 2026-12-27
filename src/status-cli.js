@@ -533,15 +533,27 @@ const ADVANCED_CONFIG_FIELDS = [
   { key: 'MC_PHYSICS_ENABLED', label: '物理模拟 (反作弊服建议 false)', fallback: 'false' },
   { key: 'MC_AUTO_RECONNECT', label: '断线自动重连 (true/false)', fallback: 'true' },
   { key: 'MC_STOP_ON_KICK', label: '被踢后停止重试 (true/false)', fallback: 'true' },
-  { key: 'MC_DEBUG_PACKETS', label: '日志输出数据包内容 (true/false)', fallback: 'false' }
+  { key: 'MC_DEBUG_PACKETS', label: '日志输出数据包内容 (true/false)', fallback: 'false' },
+  { key: 'MC_AI_ENABLED', label: 'AI 私信自动回复 (true/false)', fallback: 'false' },
+  { key: 'MC_AI_API_URL', label: 'AI API 地址 (OpenAI 兼容)', fallback: '' },
+  { key: 'MC_AI_API_KEY', label: 'AI API Key', secret: 'aiApiKey' },
+  { key: 'MC_AI_MODEL', label: 'AI 模型名称', fallback: 'gpt-4o-mini' },
+  { key: 'MC_AI_REPLY_COMMAND', label: 'AI 私信回复指令', fallback: '/m' },
+  { key: 'MC_AI_SYSTEM_PROMPT', label: 'AI 系统提示词', fallback: '默认 Minecraft 助手提示词' },
+  { key: 'MC_AI_COOLDOWN_SECONDS', label: 'AI 单人冷却 (秒)', fallback: '5' },
+  { key: 'MC_AI_TIMEOUT_SECONDS', label: 'AI 请求超时 (秒)', fallback: '20' },
+  { key: 'MC_AI_MAX_HISTORY', label: 'AI 上下文轮数 (0-20)', fallback: '6' },
+  { key: 'MC_AI_MAX_REPLY_LENGTH', label: 'AI 单条最大字数 (30-240)', fallback: '180' },
+  { key: 'MC_AI_WHISPER_REGEX', label: 'AI 自定义私信匹配正则 (可选)', fallback: '' }
 ];
 
 async function editConfigMenu() {
   const current = configAdminRequest({ action: 'get' });
   const draft = { ...current.values };
-  let passwordConfigured = Boolean(current.passwordConfigured);
-  let passwordAction;
-  let newPassword = '';
+  const secretState = {
+    password: { configured: Boolean(current.passwordConfigured), action: undefined, value: '' },
+    aiApiKey: { configured: Boolean(current.aiApiKeyConfigured), action: undefined, value: '' }
+  };
   let dirty = false;
   let showAdvanced = false;
 
@@ -551,16 +563,18 @@ async function editConfigMenu() {
     fields.forEach((field, idx) => {
       let shown;
       if (field.secret) {
-        if (passwordAction === 'set') shown = paint('33', '已修改（待保存）');
-        else if (passwordAction === 'clear') shown = paint('33', '将清除（待保存）');
-        else shown = passwordConfigured ? '已配置' : '未配置';
+        const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
+        const s = secretState[sKey];
+        if (s.action === 'set') shown = paint('33', '已修改（待保存）');
+        else if (s.action === 'clear') shown = paint('33', '将清除（待保存）');
+        else shown = s.configured ? '已配置' : '未配置';
       } else {
         const raw = draft[field.key] ?? '';
         shown = field.display ? field.display(raw) : (raw || field.fallback || '-');
       }
       process.stdout.write(`  ${String(idx + 1).padStart(2, ' ')}. ${field.label}：${shown}\n`);
     });
-    const advHint = showAdvanced ? 'a 收起高级项' : 'a 展开高级项';
+    const advHint = showAdvanced ? 'a 收起高级/AI项' : 'a 展开高级/AI项';
     process.stdout.write(`  ${paint('90', `[编号修改 | ${advHint} | s 保存并重启 | 0 取消返回]`)}\n`);
 
     let input;
@@ -584,9 +598,13 @@ async function editConfigMenu() {
         return;
       }
       const request = { action: 'update', values: draft };
-      if (passwordAction) {
-        request.passwordAction = passwordAction;
-        if (passwordAction === 'set') request.password = newPassword;
+      if (secretState.password.action) {
+        request.passwordAction = secretState.password.action;
+        if (secretState.password.action === 'set') request.password = secretState.password.value;
+      }
+      if (secretState.aiApiKey.action) {
+        request.aiApiKeyAction = secretState.aiApiKey.action;
+        if (secretState.aiApiKey.action === 'set') request.aiApiKey = secretState.aiApiKey.value;
       }
       const result = configAdminRequest(request);
       process.stdout.write('配置已保存，正在重启服务...\n');
@@ -607,16 +625,21 @@ async function editConfigMenu() {
     const field = fields[index - 1];
     try {
       if (field.secret) {
-        const pwd = await promptSecret('新插件密码（回车保留，输入 CLEAR 清除）：');
-        if (pwd === 'CLEAR') {
-          passwordAction = 'clear';
-          newPassword = '';
-          passwordConfigured = false;
+        const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
+        const s = secretState[sKey];
+        const promptText = sKey === 'aiApiKey'
+          ? '新 AI API Key（回车保留，输入 CLEAR 清除）：'
+          : '新插件密码（回车保留，输入 CLEAR 清除）：';
+        const val = await promptSecret(promptText);
+        if (val === 'CLEAR') {
+          s.action = 'clear';
+          s.value = '';
+          s.configured = false;
           dirty = true;
-        } else if (pwd) {
-          passwordAction = 'set';
-          newPassword = pwd;
-          passwordConfigured = true;
+        } else if (val) {
+          s.action = 'set';
+          s.value = val;
+          s.configured = true;
           dirty = true;
         }
       } else {

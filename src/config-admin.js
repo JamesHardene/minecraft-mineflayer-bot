@@ -11,7 +11,10 @@ const editableKeys = [
   'MC_LOGIN_DELAY_SECONDS', 'MC_LOGIN_COMMAND', 'MC_RECONNECT_INITIAL_SECONDS',
   'MC_RECONNECT_MAX_SECONDS', 'MC_RECONNECT_JITTER_SECONDS', 'MC_STATUS_INTERVAL_SECONDS',
   'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS', 'MC_PHYSICS_ENABLED',
-  'MC_AUTO_RECONNECT', 'MC_STOP_ON_KICK', 'MC_DEBUG_PACKETS'
+  'MC_AUTO_RECONNECT', 'MC_STOP_ON_KICK', 'MC_DEBUG_PACKETS',
+  'MC_AI_ENABLED', 'MC_AI_API_URL', 'MC_AI_MODEL', 'MC_AI_SYSTEM_PROMPT',
+  'MC_AI_REPLY_COMMAND', 'MC_AI_TIMEOUT_SECONDS', 'MC_AI_COOLDOWN_SECONDS',
+  'MC_AI_MAX_HISTORY', 'MC_AI_MAX_REPLY_LENGTH', 'MC_AI_WHISPER_REGEX'
 ];
 const pathKeys = new Set([
   'MCBOT_DATA_DIR', 'MCBOT_STATUS_FILE', 'MCBOT_CONTROL_SOCKET', 'MCBOT_CONTROL_MAX_TEXT',
@@ -76,6 +79,28 @@ function validate(values) {
   const command = String(values.MC_LOGIN_COMMAND || '/l').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(command)) fail('MC_LOGIN_COMMAND must be a short slash command');
   values.MC_LOGIN_COMMAND = command;
+  values.MC_AI_ENABLED = boolean('MC_AI_ENABLED', values.MC_AI_ENABLED === undefined ? 'false' : values.MC_AI_ENABLED);
+  const aiUrl = String(values.MC_AI_API_URL || '').trim();
+  validateSingleLine('MC_AI_API_URL', aiUrl);
+  if (aiUrl && (!/^https?:\/\//i.test(aiUrl) || /\s/.test(aiUrl))) fail('MC_AI_API_URL must be a valid http:// or https:// URL');
+  values.MC_AI_API_URL = aiUrl;
+  validateSingleLine('MC_AI_MODEL', values.MC_AI_MODEL || '');
+  values.MC_AI_MODEL = String(values.MC_AI_MODEL || 'gpt-4o-mini').trim() || 'gpt-4o-mini';
+  validateSingleLine('MC_AI_SYSTEM_PROMPT', values.MC_AI_SYSTEM_PROMPT || '');
+  values.MC_AI_SYSTEM_PROMPT = String(values.MC_AI_SYSTEM_PROMPT || '').trim();
+  const aiReplyCmd = String(values.MC_AI_REPLY_COMMAND || '/m').trim();
+  if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(aiReplyCmd)) fail('MC_AI_REPLY_COMMAND must be a short slash command such as /m');
+  values.MC_AI_REPLY_COMMAND = aiReplyCmd;
+  values.MC_AI_TIMEOUT_SECONDS = integer('MC_AI_TIMEOUT_SECONDS', values.MC_AI_TIMEOUT_SECONDS || '20', 3, 120);
+  values.MC_AI_COOLDOWN_SECONDS = integer('MC_AI_COOLDOWN_SECONDS', values.MC_AI_COOLDOWN_SECONDS || '5', 0, 300);
+  values.MC_AI_MAX_HISTORY = integer('MC_AI_MAX_HISTORY', values.MC_AI_MAX_HISTORY || '6', 0, 20);
+  values.MC_AI_MAX_REPLY_LENGTH = integer('MC_AI_MAX_REPLY_LENGTH', values.MC_AI_MAX_REPLY_LENGTH || '180', 30, 240);
+  const aiRegex = String(values.MC_AI_WHISPER_REGEX || '').trim();
+  validateSingleLine('MC_AI_WHISPER_REGEX', aiRegex);
+  if (aiRegex) {
+    try { new RegExp(aiRegex, 'i'); } catch (error) { fail(`MC_AI_WHISPER_REGEX is invalid: ${error.message}`); }
+  }
+  values.MC_AI_WHISPER_REGEX = aiRegex;
 }
 const lockStaleMs = 60000;
 
@@ -118,7 +143,7 @@ function acquireLock() {
 }
 
 function renderEnvContent(values, originalContent) {
-  const managedKeys = new Set([...editableKeys, ...pathKeys, 'MC_LOGIN_PASSWORD']);
+  const managedKeys = new Set([...editableKeys, ...pathKeys, 'MC_LOGIN_PASSWORD', 'MC_AI_API_KEY']);
   const written = new Set();
   const output = [];
   for (const raw of String(originalContent || '').split(/\r?\n/)) {
@@ -169,8 +194,9 @@ function writeAtomic(values, originalContent) {
 function response(values) {
   return {
     ok: true,
-    values: Object.fromEntries(editableKeys.filter((key) => key !== 'MC_LOGIN_PASSWORD').map((key) => [key, values[key] ?? ''])),
-    passwordConfigured: Boolean(values.MC_LOGIN_PASSWORD)
+    values: Object.fromEntries(editableKeys.filter((key) => key !== 'MC_LOGIN_PASSWORD' && key !== 'MC_AI_API_KEY').map((key) => [key, values[key] ?? ''])),
+    passwordConfigured: Boolean(values.MC_LOGIN_PASSWORD),
+    aiApiKeyConfigured: Boolean(values.MC_AI_API_KEY)
   };
 }
 function main(request) {
@@ -191,6 +217,13 @@ function main(request) {
     values.MC_LOGIN_PASSWORD = password;
   } else if (request.passwordAction === 'clear') {
     delete values.MC_LOGIN_PASSWORD;
+  }
+  if (request.aiApiKeyAction === 'set') {
+    const apiKey = String(request.aiApiKey || '').trim();
+    if (!apiKey || /[\r\n\u0000]/.test(apiKey) || apiKey.length > 512) fail('MC_AI_API_KEY is invalid');
+    values.MC_AI_API_KEY = apiKey;
+  } else if (request.aiApiKeyAction === 'clear') {
+    delete values.MC_AI_API_KEY;
   }
   validate(values);
   writeAtomic(values, originalContent);

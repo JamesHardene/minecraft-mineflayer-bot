@@ -844,6 +844,16 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_AUTO_RECONNECT 'true'
     write_env_value MC_STOP_ON_KICK 'true'
     write_env_value MC_DEBUG_PACKETS 'false'
+    write_env_value MC_AI_ENABLED 'false'
+    write_env_value MC_AI_API_URL ''
+    write_env_value MC_AI_MODEL 'gpt-4o-mini'
+    write_env_value MC_AI_REPLY_COMMAND '/m'
+    write_env_value MC_AI_SYSTEM_PROMPT ''
+    write_env_value MC_AI_TIMEOUT_SECONDS '20'
+    write_env_value MC_AI_COOLDOWN_SECONDS '5'
+    write_env_value MC_AI_MAX_HISTORY '6'
+    write_env_value MC_AI_MAX_REPLY_LENGTH '180'
+    write_env_value MC_AI_WHISPER_REGEX ''
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
     write_env_value MCBOT_STATUS_FILE "$DATA_DIR/status.json"
     write_env_value MCBOT_CONTROL_SOCKET '/run/minecraft-bot/control.sock'
@@ -920,6 +930,30 @@ else
   fi
   if ! grep -q '^MC_DEBUG_PACKETS=' "$CONFIG_FILE"; then
     printf 'MC_DEBUG_PACKETS="false"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_ENABLED=' "$CONFIG_FILE"; then
+    printf 'MC_AI_ENABLED="false"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_API_URL=' "$CONFIG_FILE"; then
+    printf 'MC_AI_API_URL=""\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MODEL=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MODEL="gpt-4o-mini"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_REPLY_COMMAND=' "$CONFIG_FILE"; then
+    printf 'MC_AI_REPLY_COMMAND="/m"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_TIMEOUT_SECONDS=' "$CONFIG_FILE"; then
+    printf 'MC_AI_TIMEOUT_SECONDS="20"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_COOLDOWN_SECONDS=' "$CONFIG_FILE"; then
+    printf 'MC_AI_COOLDOWN_SECONDS="5"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MAX_HISTORY=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_HISTORY="6"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MAX_REPLY_LENGTH=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_REPLY_LENGTH="180"\n' >> "$CONFIG_FILE"
   fi
 
   info "保留已有配置文件：$CONFIG_FILE"

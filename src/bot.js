@@ -69,6 +69,44 @@ function validateLoginCommand(value) {
   return command;
 }
 
+function validateSlashCommand(name, value, fallback) {
+  const command = String(value || fallback).trim();
+  if (!command.startsWith('/') || command.length > 64 || /[\r\n\u0000\s]/.test(command)) {
+    throw new Error(`${name} must be a short slash command such as ${fallback}`);
+  }
+  return command;
+}
+
+function validateOptionalUrl(name, value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return '';
+  if (/[\r\n\u0000\s]/.test(trimmed) || !/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`${name} must be a valid http:// or https:// URL`);
+  }
+  return trimmed;
+}
+
+function validateOptionalSingleLine(name, value, fallback = '', maxLength = 2000) {
+  const raw = value === undefined || value === null || value === '' ? fallback : String(value);
+  if (/[\r\n\u0000]/.test(raw)) {
+    throw new Error(`${name} cannot contain newlines or NUL characters`);
+  }
+  if (raw.length > maxLength) {
+    throw new Error(`${name} must be at most ${maxLength} characters`);
+  }
+  return raw.trim();
+}
+
+function validateOptionalRegex(name, value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return null;
+  try {
+    return new RegExp(trimmed, 'i');
+  } catch (error) {
+    throw new Error(`${name} is not a valid regular expression: ${error.message}`);
+  }
+}
+
 function booleanEnv(name, fallback) {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return fallback;
@@ -84,6 +122,7 @@ function finiteNumber(value) {
 
 let sensitivePassword = null;
 let sensitiveLoginCommand = '/l';
+let sensitiveAiApiKey = null;
 
 function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -91,13 +130,21 @@ function escapeRegExp(value) {
 
 function redactSensitive(value) {
   let text = String(value || '');
-  if (!sensitivePassword) return text;
-  const cmdPattern = new RegExp(`(${escapeRegExp(sensitiveLoginCommand)}\\s+)${escapeRegExp(sensitivePassword)}(?=\\s|$)`, 'g');
-  text = text.replace(cmdPattern, '$1[REDACTED]');
-  if (sensitivePassword.length >= 4) {
-    text = text.split(sensitivePassword).join('[REDACTED]');
-  } else if (text.trim() === sensitivePassword) {
-    text = '[REDACTED]';
+  if (sensitivePassword) {
+    const cmdPattern = new RegExp(`(${escapeRegExp(sensitiveLoginCommand)}\\s+)${escapeRegExp(sensitivePassword)}(?=\\s|$)`, 'g');
+    text = text.replace(cmdPattern, '$1[REDACTED]');
+    if (sensitivePassword.length >= 4) {
+      text = text.split(sensitivePassword).join('[REDACTED]');
+    } else if (text.trim() === sensitivePassword) {
+      text = '[REDACTED]';
+    }
+  }
+  if (sensitiveAiApiKey) {
+    if (sensitiveAiApiKey.length >= 4) {
+      text = text.split(sensitiveAiApiKey).join('[REDACTED]');
+    } else if (text.trim() === sensitiveAiApiKey) {
+      text = '[REDACTED]';
+    }
   }
   return text;
 }
@@ -228,7 +275,23 @@ const config = {
   controlMaxText: integerEnv('MCBOT_CONTROL_MAX_TEXT', 256, 32, 4096),
   loginPassword: validateLoginPassword(configuredPassword),
   loginDelayMs: secondsEnv('MC_LOGIN_DELAY_SECONDS', 3, 0, 60),
-  loginCommand: validateLoginCommand(process.env.MC_LOGIN_COMMAND || '/l')
+  loginCommand: validateLoginCommand(process.env.MC_LOGIN_COMMAND || '/l'),
+  aiEnabled: booleanEnv('MC_AI_ENABLED', false),
+  aiApiUrl: validateOptionalUrl('MC_AI_API_URL', process.env.MC_AI_API_URL || ''),
+  aiApiKey: validateOptionalSingleLine('MC_AI_API_KEY', process.env.MC_AI_API_KEY || '', '', 512),
+  aiModel: validateOptionalSingleLine('MC_AI_MODEL', process.env.MC_AI_MODEL || '', 'gpt-4o-mini', 128),
+  aiSystemPrompt: validateOptionalSingleLine(
+    'MC_AI_SYSTEM_PROMPT',
+    process.env.MC_AI_SYSTEM_PROMPT || '',
+    '你是一个在 Minecraft 服务器里挂机的友好玩家助手，请用简短自然的中文回复私信，不要使用 Markdown 格式，单条回复尽量控制在 100 字以内。',
+    2000
+  ),
+  aiReplyCommand: validateSlashCommand('MC_AI_REPLY_COMMAND', process.env.MC_AI_REPLY_COMMAND || '/m', '/m'),
+  aiTimeoutMs: secondsEnv('MC_AI_TIMEOUT_SECONDS', 20, 3, 120),
+  aiCooldownMs: secondsEnv('MC_AI_COOLDOWN_SECONDS', 5, 0, 300),
+  aiMaxHistory: integerEnv('MC_AI_MAX_HISTORY', 6, 0, 20),
+  aiMaxReplyLength: integerEnv('MC_AI_MAX_REPLY_LENGTH', 180, 30, 240),
+  aiWhisperRegex: validateOptionalRegex('MC_AI_WHISPER_REGEX', process.env.MC_AI_WHISPER_REGEX || '')
 };
 
 if (!['offline', 'microsoft'].includes(config.auth)) {
@@ -237,6 +300,7 @@ if (!['offline', 'microsoft'].includes(config.auth)) {
 
 sensitivePassword = config.loginPassword;
 sensitiveLoginCommand = config.loginCommand;
+sensitiveAiApiKey = config.aiApiKey || null;
 
 const state = {
   schemaVersion: 2,
@@ -494,6 +558,255 @@ function scheduleServerLogin(currentBot) {
       log('warn', 'server login command failed', { command: config.loginCommand, error: error.message });
     }
   }, config.loginDelayMs);
+}
+
+const aiPlayerHistories = new Map();
+const aiLastReplyAt = new Map();
+const aiInFlightPlayers = new Set();
+const AI_HISTORY_TTL_MS = 30 * 60 * 1000;
+const AI_MAX_CONCURRENT_REQUESTS = 3;
+let aiActiveRequests = 0;
+
+function isValidPlayerName(name) {
+  return /^\.?[A-Za-z0-9_]{2,16}$/.test(String(name || ''));
+}
+
+function extractPlayerNameFromSegment(segment) {
+  const cleaned = String(segment || '')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[<>《》【】「」]/g, ' ')
+    .trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    const candidate = tokens[i].replace(/^[:：,，.]+|[:：,，.]+$/g, '');
+    if (isValidPlayerName(candidate)) return candidate;
+  }
+  return null;
+}
+
+function parseIncomingWhisper(plainText, jsonMessage, botUsername) {
+  const selfLower = String(botUsername || '').toLowerCase();
+  const text = String(plainText || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!text && !jsonMessage) return null;
+
+  const accept = (rawSender, rawContent) => {
+    const sender = isValidPlayerName(rawSender) ? rawSender : extractPlayerNameFromSegment(rawSender);
+    const content = String(rawContent || '').trim();
+    if (!sender || !content) return null;
+    if (sender.toLowerCase() === selfLower) return null;
+    if (/^(me|you|console|server|system|我|你|系统)$/i.test(sender)) return null;
+    return { sender, content };
+  };
+
+  if (text && config.aiWhisperRegex) {
+    const customMatch = text.match(config.aiWhisperRegex);
+    if (customMatch && customMatch[1] && customMatch[2]) {
+      const parsed = accept(customMatch[1], customMatch[2]);
+      if (parsed) return parsed;
+    }
+  }
+
+  if (jsonMessage && typeof jsonMessage === 'object') {
+    const translateKey = jsonMessage.translate || (jsonMessage.json && jsonMessage.json.translate);
+    const withArgs = jsonMessage.with || (jsonMessage.json && jsonMessage.json.with);
+    if (translateKey === 'commands.message.display.outgoing') return null;
+    if (translateKey === 'commands.message.display.incoming' && Array.isArray(withArgs) && withArgs.length >= 2) {
+      const senderText = withArgs[0] && typeof withArgs[0].toString === 'function' && withArgs[0].toString() !== '[object Object]'
+        ? withArgs[0].toString()
+        : extractChatText(withArgs[0]);
+      const bodyText = withArgs[1] && typeof withArgs[1].toString === 'function' && withArgs[1].toString() !== '[object Object]'
+        ? withArgs[1].toString()
+        : extractChatText(withArgs[1]);
+      const parsed = accept(senderText, bodyText);
+      if (parsed) return parsed;
+    }
+  }
+
+  if (!text) return null;
+
+  if (/^(?:you\s+whisper\s+to\s+|你悄悄地对|\[(?:me|you|我)\s*(?:->|→|»)\s*)/i.test(text)) {
+    return null;
+  }
+
+  const targetAlternation = selfLower
+    ? `(?:me|you|我|你|${escapeRegExp(botUsername)})`
+    : '(?:me|you|我|你)';
+
+  const patterns = [
+    /^(.{1,48}?)\s+whispers(?:\s+to\s+you)?\s*[:：]\s*(.+)$/i,
+    /^(.{1,48}?)\s*(?:悄悄地?对你说|对你悄悄说|私聊你|私信你)\s*[:：]\s*(.+)$/i,
+    new RegExp(`^(?:\\[?(?:私聊|私信|密语|悄悄话|msg|pm|whisper)\\]?\\s*)?[\\[\\(]?(.{1,48}?)\\s*(?:->|→|»|-->)\\s*${targetAlternation}[\\]\\)]?\\s*[:：»>]?\\s*(.+)$`, 'i'),
+    /^(?:\[?(?:私聊|私信|密语|msg|pm)\]?\s*)?(?:from|来自)\s+(.{1,48}?)\s*[:：»>]\s*(.+)$/i
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match && match[1] && match[2]) {
+      const parsed = accept(match[1], match[2]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function resolveAiEndpoint(baseUrl) {
+  const trimmed = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
+  return `${trimmed}/chat/completions`;
+}
+
+function extractAiReplyText(data) {
+  const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+  const content = choice && choice.message ? choice.message.content : null;
+  let text = '';
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((part) => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+      .join(' ');
+  }
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function splitReplyChunks(text, maxChunkLength, maxChunks = 2) {
+  const chars = Array.from(String(text || '').trim());
+  if (chars.length === 0) return [];
+  const limit = Math.max(16, maxChunkLength);
+  const chunks = [];
+  let offset = 0;
+  while (offset < chars.length && chunks.length < maxChunks) {
+    const remaining = chars.length - offset;
+    if (chunks.length === maxChunks - 1 && remaining > limit) {
+      chunks.push(`${chars.slice(offset, offset + Math.max(1, limit - 1)).join('').trim()}…`);
+      break;
+    }
+    chunks.push(chars.slice(offset, offset + limit).join('').trim());
+    offset += limit;
+  }
+  return chunks.filter(Boolean);
+}
+
+function pruneAiHistories(now) {
+  for (const [key, entry] of aiPlayerHistories.entries()) {
+    if (now - entry.updatedAt > AI_HISTORY_TTL_MS) {
+      aiPlayerHistories.delete(key);
+    }
+  }
+}
+
+async function requestAiReply(sender, content) {
+  const endpoint = resolveAiEndpoint(config.aiApiUrl);
+  if (!endpoint) throw new Error('MC_AI_API_URL is not configured');
+
+  const now = Date.now();
+  pruneAiHistories(now);
+  const playerKey = sender.toLowerCase();
+  const record = aiPlayerHistories.get(playerKey);
+  const history = record && config.aiMaxHistory > 0
+    ? record.messages.slice(-(config.aiMaxHistory * 2))
+    : [];
+
+  const messages = [];
+  if (config.aiSystemPrompt) {
+    messages.push({ role: 'system', content: config.aiSystemPrompt });
+  }
+  for (const item of history) messages.push(item);
+  messages.push({ role: 'user', content: `[${sender}] ${content}` });
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (config.aiApiKey) headers.Authorization = `Bearer ${config.aiApiKey}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: config.aiModel,
+      messages,
+      max_tokens: 220,
+      temperature: 0.7
+    }),
+    signal: AbortSignal.timeout(config.aiTimeoutMs)
+  });
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '');
+    throw new Error(`HTTP ${response.status}: ${errBody.slice(0, 200)}`);
+  }
+
+  const data = await response.json();
+  const reply = extractAiReplyText(data);
+  if (!reply) throw new Error('AI API returned empty content');
+
+  if (config.aiMaxHistory > 0) {
+    const nextHistory = [
+      ...history,
+      { role: 'user', content: `[${sender}] ${content}` },
+      { role: 'assistant', content: reply }
+    ].slice(-(config.aiMaxHistory * 2));
+    aiPlayerHistories.set(playerKey, { updatedAt: Date.now(), messages: nextHistory });
+  }
+
+  return reply;
+}
+
+function handleAiWhisper(currentBot, plainText, jsonMessage) {
+  if (!config.aiEnabled || !config.aiApiUrl || stopping || bot !== currentBot || state.status !== 'online') {
+    return;
+  }
+  const whisper = parseIncomingWhisper(plainText, jsonMessage, currentBot.username || config.username);
+  if (!whisper) return;
+
+  const playerKey = whisper.sender.toLowerCase();
+  const now = Date.now();
+  const lastAt = aiLastReplyAt.get(playerKey) || 0;
+  if (aiInFlightPlayers.has(playerKey)) return;
+  if (config.aiCooldownMs > 0 && now - lastAt < config.aiCooldownMs) return;
+  if (aiActiveRequests >= AI_MAX_CONCURRENT_REQUESTS) {
+    log('warn', 'ai whisper skipped due to concurrency limit', { sender: whisper.sender });
+    return;
+  }
+
+  aiInFlightPlayers.add(playerKey);
+  aiLastReplyAt.set(playerKey, now);
+  aiActiveRequests += 1;
+  log('info', 'ai whisper detected', { sender: whisper.sender, content: whisper.content.slice(0, 120) });
+
+  requestAiReply(whisper.sender, whisper.content)
+    .then(async (reply) => {
+      if (stopping || bot !== currentBot || state.status !== 'online') return;
+      const prefix = `${config.aiReplyCommand} ${whisper.sender} `;
+      const maxChunk = Math.max(16, Math.min(config.aiMaxReplyLength, 250 - prefix.length));
+      const chunks = splitReplyChunks(reply, maxChunk, 2);
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (stopping || bot !== currentBot || state.status !== 'online') return;
+        if (i > 0) await new Promise((resolve) => setTimeout(resolve, 800));
+        if (stopping || bot !== currentBot || state.status !== 'online') return;
+        currentBot.chat(`${prefix}${chunks[i]}`);
+      }
+      log('info', 'ai whisper reply sent', {
+        sender: whisper.sender,
+        command: config.aiReplyCommand,
+        chunks: chunks.length,
+        reply: reply.slice(0, 160)
+      });
+    })
+    .catch((error) => {
+      log('warn', 'ai whisper reply failed', {
+        sender: whisper.sender,
+        error: error && error.message ? error.message : String(error)
+      });
+    })
+    .finally(() => {
+      aiInFlightPlayers.delete(playerKey);
+      aiActiveRequests = Math.max(0, aiActiveRequests - 1);
+    });
 }
 
 function handleControlRequest(client, request) {
@@ -904,6 +1217,7 @@ function attachBotEvents(currentBot) {
     };
     broadcastControlEvent(event);
     log('info', 'minecraft message received', event);
+    handleAiWhisper(currentBot, message, jsonMessage);
   });
 
   currentBot.on('kicked', (reason) => {
