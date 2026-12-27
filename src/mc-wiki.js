@@ -254,18 +254,25 @@ async function searchMinecraftWiki(rawQuery, options = {}) {
     : [];
 
   if (rawResults.length === 0 && query.includes(' ')) {
-    const shorter = query.split(/\s+/)[0];
-    if (shorter && shorter !== query) {
+    const tokens = Array.from(new Set(query.split(/\s+/).filter((t) => t.length >= 2)))
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 3);
+    for (const token of tokens) {
+      if (token === query) continue;
       const retryData = await wikiApiFetch(baseUrl, {
         action: 'query',
         list: 'search',
         srnamespace: '0',
         srlimit: '6',
-        srsearch: shorter
+        srsearch: token
       }, timeoutMs);
-      rawResults = (retryData && retryData.query && Array.isArray(retryData.query.search))
+      const found = (retryData && retryData.query && Array.isArray(retryData.query.search))
         ? retryData.query.search
         : [];
+      if (found.length > 0) {
+        rawResults = found;
+        break;
+      }
     }
   }
 

@@ -308,6 +308,7 @@ function buildRequestSpec({
   messages,
   rawConversation,
   tools,
+  toolChoice,
   reasoningEffort,
   serviceTier,
   maxTokens = 260,
@@ -320,6 +321,7 @@ function buildRequestSpec({
   const effort = String(reasoningEffort || '').trim().toLowerCase();
   const tier = String(serviceTier || '').trim();
   const hasTools = Array.isArray(tools) && tools.length > 0;
+  const resolvedToolChoice = String(toolChoice || 'auto').trim() || 'auto';
   const headers = { 'Content-Type': 'application/json' };
   let body = {};
 
@@ -345,7 +347,11 @@ function buildRequestSpec({
         description: t.description,
         parameters: t.parameters
       }));
-      body.tool_choice = 'auto';
+      if (['auto', 'none', 'required'].includes(resolvedToolChoice)) {
+        body.tool_choice = resolvedToolChoice;
+      } else {
+        body.tool_choice = { type: 'function', name: resolvedToolChoice };
+      }
     }
     if (effort && effort !== 'auto') body.reasoning = { effort };
     if (tier && tier !== 'auto') body.service_tier = tier;
@@ -380,7 +386,11 @@ function buildRequestSpec({
           parameters: t.parameters
         }
       }));
-      body.tool_choice = 'auto';
+      if (['auto', 'none', 'required'].includes(resolvedToolChoice)) {
+        body.tool_choice = resolvedToolChoice;
+      } else {
+        body.tool_choice = { type: 'function', function: { name: resolvedToolChoice } };
+      }
     }
     if (stream) body.stream_options = { include_usage: true };
     if (effort && effort !== 'auto') body.reasoning_effort = effort;
@@ -407,6 +417,11 @@ function buildRequestSpec({
         description: t.description,
         input_schema: t.parameters
       }));
+      if (resolvedToolChoice === 'required') {
+        body.tool_choice = { type: 'any' };
+      } else if (resolvedToolChoice !== 'auto' && resolvedToolChoice !== 'none') {
+        body.tool_choice = { type: 'tool', name: resolvedToolChoice };
+      }
     }
     if (effort && effort !== 'auto' && effort !== 'none') {
       const budget = EFFORT_BUDGET_MAP[effort] || 2048;
@@ -439,6 +454,16 @@ function buildRequestSpec({
           parameters: t.parameters
         }))
       }];
+      if (resolvedToolChoice === 'required') {
+        body.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
+      } else if (resolvedToolChoice !== 'auto' && resolvedToolChoice !== 'none') {
+        body.toolConfig = {
+          functionCallingConfig: {
+            mode: 'ANY',
+            allowedFunctionNames: [resolvedToolChoice]
+          }
+        };
+      }
     }
     if (effort && effort !== 'auto') {
       const budget = effort === 'none' ? 0 : (EFFORT_BUDGET_MAP[effort] || 2048);
@@ -804,6 +829,7 @@ async function executeWithTools(options) {
     protocol,
     tools,
     onToolCall,
+    firstRoundToolChoice = 'auto',
     maxToolRounds = 2,
     timeoutMs = 45000
   } = options;
@@ -814,15 +840,35 @@ async function executeWithTools(options) {
   for (let round = 0; round <= maxToolRounds; round += 1) {
     const remainingMs = Math.max(3000, deadline - Date.now());
     const allowToolsThisRound = round < maxToolRounds && Array.isArray(tools) && tools.length > 0;
-    const res = await executeSingleRequest({
-      ...options,
-      protocol,
-      stream: false,
-      timeoutMs: remainingMs,
-      rawConversation: conversation,
-      tools: allowToolsThisRound ? tools : undefined,
-      includeRawData: true
-    });
+    const roundToolChoice = round === 0 ? firstRoundToolChoice : 'auto';
+    let res;
+    try {
+      res = await executeSingleRequest({
+        ...options,
+        protocol,
+        stream: false,
+        timeoutMs: remainingMs,
+        rawConversation: conversation,
+        tools: allowToolsThisRound ? tools : undefined,
+        toolChoice: allowToolsThisRound ? roundToolChoice : undefined,
+        includeRawData: true
+      });
+    } catch (error) {
+      if (round === 0 && allowToolsThisRound && roundToolChoice !== 'auto' && error && [400, 422].includes(error.status) && /tool_choice|toolConfig/i.test(String(error.message || ''))) {
+        res = await executeSingleRequest({
+          ...options,
+          protocol,
+          stream: false,
+          timeoutMs: Math.max(3000, deadline - Date.now()),
+          rawConversation: conversation,
+          tools,
+          toolChoice: 'auto',
+          includeRawData: true
+        });
+      } else {
+        throw error;
+      }
+    }
 
     const calls = allowToolsThisRound ? extractToolCalls(protocol, res.rawData) : [];
     if (calls.length === 0 || typeof onToolCall !== 'function') {

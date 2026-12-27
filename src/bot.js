@@ -669,7 +669,60 @@ function checkGlobalAiRateLimit(now) {
   return null;
 }
 
-async function requestAiReply(sender, content) {
+function computeWikiThinkingDelayMs(lookupCount) {
+  const count = Number.isFinite(Number(lookupCount)) ? Math.max(1, Math.floor(Number(lookupCount))) : 1;
+  return Math.max(1600, count * 800);
+}
+
+function createWikiThinkingNotifier(currentBot, sender) {
+  const ctrl = {
+    count: 0,
+    firstLookupAt: 0,
+    timer: null,
+    sent: false,
+    sentAt: 0,
+    cancelled: false,
+    notifyLookup() {
+      ctrl.count += 1;
+      if (ctrl.cancelled || ctrl.sent) return;
+      const now = Date.now();
+      if (!ctrl.firstLookupAt) ctrl.firstLookupAt = now;
+      const targetDelayMs = computeWikiThinkingDelayMs(ctrl.count);
+      const remainingMs = Math.max(0, ctrl.firstLookupAt + targetDelayMs - now);
+      if (ctrl.timer) clearTimeout(ctrl.timer);
+      ctrl.timer = setTimeout(() => {
+        ctrl.timer = null;
+        if (ctrl.cancelled || ctrl.sent) return;
+        if (stopping || bot !== currentBot || state.status !== 'online') return;
+        ctrl.sent = true;
+        ctrl.sentAt = Date.now();
+        try {
+          currentBot.chat(`${config.aiReplyCommand} ${sender} 我想想`);
+          log('info', 'ai wiki thinking notice sent', {
+            sender,
+            wikiLookups: ctrl.count,
+            delayMs: targetDelayMs
+          });
+        } catch (err) {
+          log('warn', 'ai wiki thinking notice failed', {
+            sender,
+            error: err && err.message ? err.message : String(err)
+          });
+        }
+      }, remainingMs);
+    },
+    cancel() {
+      ctrl.cancelled = true;
+      if (ctrl.timer) {
+        clearTimeout(ctrl.timer);
+        ctrl.timer = null;
+      }
+    }
+  };
+  return ctrl;
+}
+
+async function requestAiReply(sender, content, hooks = {}) {
   if (!config.aiApiUrl) throw new Error('MC_AI_API_URL is not configured');
 
   const now = Date.now();
@@ -688,11 +741,17 @@ async function requestAiReply(sender, content) {
 
   const wikiTitles = [];
   let wikiMethod = 'none';
+  const notifyWikiLookup = (q) => {
+    if (hooks && typeof hooks.onWikiLookupStart === 'function') {
+      hooks.onWikiLookupStart(q);
+    }
+  };
 
   const runPreSearchFallback = async (modeForPreSearch) => {
     let promptWithWiki = config.aiSystemPrompt;
     const wikiIntent = extractWikiQuery(content, modeForPreSearch);
     if (wikiIntent) {
+      notifyWikiLookup(wikiIntent.query);
       try {
         const wikiRes = await searchMinecraftWiki(wikiIntent.query, {
           baseUrl: config.aiWikiBaseUrl,
@@ -737,7 +796,8 @@ async function requestAiReply(sender, content) {
 
   let res;
   if (config.aiWikiMode === 'auto') {
-    const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，请优先调用该工具核实后再简短自然作答，不要使用 Markdown。普通闲聊无需调用。`;
+    const autoWikiIntent = extractWikiQuery(content, 'auto');
+    const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后再简短自然作答，不要凭记忆猜测，也不要使用 Markdown。普通闲聊无需调用。`;
     try {
       res = await sendAiRequest({
         apiUrl: config.aiApiUrl,
@@ -747,11 +807,13 @@ async function requestAiReply(sender, content) {
         systemPrompt: toolSystemPrompt,
         messages,
         tools: [MC_WIKI_TOOL_DEF],
+        firstRoundToolChoice: autoWikiIntent ? MC_WIKI_TOOL_DEF.name : 'auto',
         maxToolRounds: 2,
         onToolCall: async (toolName, args) => {
           if (toolName !== 'search_minecraft_wiki') return '未知工具';
           const q = String((args && args.query) || '').trim();
           if (!q) return '查询关键词为空';
+          notifyWikiLookup(q);
           try {
             const wikiRes = await searchMinecraftWiki(q, {
               baseUrl: config.aiWikiBaseUrl,
@@ -785,6 +847,14 @@ async function requestAiReply(sender, content) {
         timeoutMs: config.aiTimeoutMs,
         stream: false
       });
+      if (autoWikiIntent && (!Array.isArray(res.toolCalls) || res.toolCalls.length === 0)) {
+        log('warn', 'ai tool calling returned 0 wiki calls for MC query, falling back to pre-search wiki', {
+          sender,
+          protocol: res.protocol || config.aiProtocol,
+          query: autoWikiIntent.query
+        });
+        res = await runPreSearchFallback('auto');
+      }
     } catch (error) {
       if (error && error.toolsUnsupported) {
         log('warn', 'ai tool calling unsupported, falling back to pre-search wiki', {
@@ -815,6 +885,7 @@ async function requestAiReply(sender, content) {
 
   return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed, wikiTitles, wikiMethod };
 }
+
 
 
 function handleAiWhisper(currentBot, plainText, jsonMessage) {
@@ -860,9 +931,21 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
   aiActiveRequests += 1;
   log('info', 'ai whisper detected', { sender: whisper.sender, content: whisper.content.slice(0, 120) });
 
-  requestAiReply(whisper.sender, whisper.content)
+  const wikiNotifier = createWikiThinkingNotifier(currentBot, whisper.sender);
+
+  requestAiReply(whisper.sender, whisper.content, {
+    onWikiLookupStart: () => wikiNotifier.notifyLookup()
+  })
     .then(async ({ reply, protocol, fallbackUsed, wikiTitles, wikiMethod }) => {
+      wikiNotifier.cancel();
       if (stopping || bot !== currentBot || state.status !== 'online') return;
+      if (wikiNotifier.sent && config.aiChunkDelayMs > 0) {
+        const sinceNotice = Date.now() - wikiNotifier.sentAt;
+        if (sinceNotice < config.aiChunkDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, config.aiChunkDelayMs - sinceNotice));
+        }
+        if (stopping || bot !== currentBot || state.status !== 'online') return;
+      }
       const prefix = `${config.aiReplyCommand} ${whisper.sender} `;
       const maxChunk = Math.max(16, Math.min(config.aiMaxReplyLength, 250 - prefix.length));
       const chunks = splitReplyChunks(reply, maxChunk, config.aiMaxChunks);
@@ -881,11 +964,14 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
         fallbackUsed,
         wikiMethod,
         wikiTitles,
+        wikiLookups: wikiNotifier.count,
+        wikiThinkingSent: wikiNotifier.sent,
         chunks: chunks.length,
         reply: reply.slice(0, 160)
       });
     })
     .catch((error) => {
+      wikiNotifier.cancel();
       const errMsg = error && error.message ? error.message : String(error);
       const isTimeout = Boolean(
         (error && (error.name === 'TimeoutError' || error.name === 'AbortError' || error.code === 'ABORT_ERR'))
@@ -903,6 +989,7 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
       }
     })
     .finally(() => {
+      wikiNotifier.cancel();
       aiInFlightPlayers.delete(playerKey);
       aiActiveRequests = Math.max(0, aiActiveRequests - 1);
     });
