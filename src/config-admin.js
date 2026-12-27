@@ -70,9 +70,9 @@ function validate(values) {
   values.MC_ANTIAFK_INTERVAL_SECONDS = integer('MC_ANTIAFK_INTERVAL_SECONDS', values.MC_ANTIAFK_INTERVAL_SECONDS || '45', 10, 3600);
   values.MC_ANTIAFK = boolean('MC_ANTIAFK', values.MC_ANTIAFK === undefined ? 'true' : values.MC_ANTIAFK);
   values.MC_PHYSICS_ENABLED = boolean('MC_PHYSICS_ENABLED', values.MC_PHYSICS_ENABLED === undefined ? 'false' : values.MC_PHYSICS_ENABLED);
-  values.MC_AUTO_RECONNECT = boolean('MC_AUTO_RECONNECT', values.MC_AUTO_RECONNECT === undefined ? 'false' : values.MC_AUTO_RECONNECT);
+  values.MC_AUTO_RECONNECT = boolean('MC_AUTO_RECONNECT', values.MC_AUTO_RECONNECT === undefined ? 'true' : values.MC_AUTO_RECONNECT);
   values.MC_STOP_ON_KICK = boolean('MC_STOP_ON_KICK', values.MC_STOP_ON_KICK === undefined ? 'true' : values.MC_STOP_ON_KICK);
-  values.MC_DEBUG_PACKETS = boolean('MC_DEBUG_PACKETS', values.MC_DEBUG_PACKETS === undefined ? 'true' : values.MC_DEBUG_PACKETS);
+  values.MC_DEBUG_PACKETS = boolean('MC_DEBUG_PACKETS', values.MC_DEBUG_PACKETS === undefined ? 'false' : values.MC_DEBUG_PACKETS);
   const command = String(values.MC_LOGIN_COMMAND || '/l').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(command)) fail('MC_LOGIN_COMMAND must be a short slash command');
   values.MC_LOGIN_COMMAND = command;

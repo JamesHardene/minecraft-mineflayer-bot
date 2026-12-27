@@ -221,9 +221,9 @@ const config = {
   antiAfk: booleanEnv('MC_ANTIAFK', true),
   antiAfkIntervalMs: secondsEnv('MC_ANTIAFK_INTERVAL_SECONDS', 45, 10, 3600),
   physicsEnabled: booleanEnv('MC_PHYSICS_ENABLED', false),
-  autoReconnect: booleanEnv('MC_AUTO_RECONNECT', false),
+  autoReconnect: booleanEnv('MC_AUTO_RECONNECT', true),
   stopOnKick: booleanEnv('MC_STOP_ON_KICK', true),
-  debugPackets: booleanEnv('MC_DEBUG_PACKETS', true),
+  debugPackets: booleanEnv('MC_DEBUG_PACKETS', false),
   profilesFolder: process.env.MC_PROFILES_FOLDER || path.join(dataDir, 'auth'),
   controlMaxText: integerEnv('MCBOT_CONTROL_MAX_TEXT', 256, 32, 4096),
   loginPassword: validateLoginPassword(configuredPassword),
@@ -684,6 +684,7 @@ function attachClientPacketHooks(currentBot) {
   let settingsSentInConfig = false;
   let skippedInitialPlaySettings = false;
   let serverHeldSlot = 0;
+  let playerLoadedSentInWorld = false;
 
   const recordPacket = (dir, name, params, extra = null) => {
     if (!config.debugPackets) return;
@@ -722,6 +723,11 @@ function attachClientPacketHooks(currentBot) {
 
   addEarlyListener('login', () => {
     serverHeldSlot = 0;
+    playerLoadedSentInWorld = false;
+  });
+
+  addEarlyListener('respawn', () => {
+    playerLoadedSentInWorld = false;
   });
 
   addEarlyListener('held_item_slot', (packet) => {
@@ -777,7 +783,28 @@ function attachClientPacketHooks(currentBot) {
       if (name === 'held_item_slot' && params && Number.isInteger(params.slotId)) {
         serverHeldSlot = params.slotId;
       }
-      if (name === 'teleport_confirm') {
+      if (name === 'player_loaded') {
+        if (playerLoadedSentInWorld) {
+          recordPacket('C->S', name, params, { dropped: 'duplicate_player_loaded' });
+          return;
+        }
+        playerLoadedSentInWorld = true;
+      }
+      if (!config.physicsEnabled) {
+        if (name === 'tick_end') {
+          return;
+        }
+        if (name === 'teleport_confirm') {
+          awaitingTeleportPositionLook = true;
+        } else if (MOVEMENT_PACKETS.has(name)) {
+          if (name === 'position_look' && awaitingTeleportPositionLook) {
+            awaitingTeleportPositionLook = false;
+          } else {
+            recordPacket('C->S', name, params, { dropped: 'idle_movement_suppressed' });
+            return;
+          }
+        }
+      } else if (name === 'teleport_confirm') {
         awaitingTeleportPositionLook = true;
       } else if (name === 'tick_end') {
         resetTickFlags();
