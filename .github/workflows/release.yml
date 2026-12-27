@@ -23,7 +23,7 @@ jobs:
           node --check src/config-admin.js
           node --check src/status-cli.js
 
-      - name: Build release archive and SHA-256 checksum
+      - name: Build release archive and checksums (MD5 & SHA-256)
         run: |
           rm -rf dist
           mkdir -p dist/minecraft-bot/deploy dist/minecraft-bot/src
@@ -33,6 +33,8 @@ jobs:
           printf '%s\n' "${GITHUB_REF_NAME}" > dist/minecraft-bot/VERSION
           chmod +x dist/minecraft-bot/install.sh dist/minecraft-bot/install-minecraft-bot.sh
           (cd dist && zip -r -X ../minecraft-bot-debian.zip minecraft-bot)
+          md5sum minecraft-bot-debian.zip > minecraft-bot-debian.zip.md5
+          md5sum -c minecraft-bot-debian.zip.md5
           sha256sum minecraft-bot-debian.zip > minecraft-bot-debian.zip.sha256
           sha256sum -c minecraft-bot-debian.zip.sha256
           unzip -Z1 minecraft-bot-debian.zip
@@ -43,9 +45,9 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.sha256 --clobber
+            gh release upload "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256 --clobber
           else
-            gh release create "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.sha256 \
+            gh release create "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256 \
               --title "Minecraft Mineflayer Bot ${TAG}" \
               --generate-notes
           fi

@@ -4,6 +4,7 @@ umask 077
 
 REPO=${MCBOT_GITHUB_REPO:-JamesHardene/minecraft-mineflayer-bot}
 RELEASE_TAG=${MCBOT_RELEASE_TAG:-latest}
+RELEASE_MD5=${MCBOT_RELEASE_MD5:-}
 RELEASE_SHA256=${MCBOT_RELEASE_SHA256:-}
 CONFIG_FILE=/etc/minecraft-bot/minecraft-bot.env
 ASSET_NAME=minecraft-bot-debian.zip
@@ -92,6 +93,7 @@ ensure_tools() {
   local missing=()
   command -v curl >/dev/null 2>&1 || missing+=(curl)
   command -v unzip >/dev/null 2>&1 || missing+=(unzip)
+  command -v md5sum >/dev/null 2>&1 || missing+=(coreutils)
   command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
   command -v awk >/dev/null 2>&1 || missing+=(awk)
   command -v sed >/dev/null 2>&1 || missing+=(sed)
@@ -178,6 +180,53 @@ resolve_release() {
   RELEASE_API_TAG=$tag
 
   info "发现最新 Release：$RELEASE_API_TAG"
+}
+
+extract_md5() {
+  local content=$1
+  printf '%s\n' "$content" | awk -v target="$ASSET_NAME" '
+    $0 ~ target && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{32}([[:space:]]|$)/ { match($0, /[0-9A-Fa-f]{32}/); print tolower(substr($0, RSTART, 32)); exit }
+    NR == 1 && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{32}([[:space:]]|$)/ { match($0, /[0-9A-Fa-f]{32}/); print tolower(substr($0, RSTART, 32)); exit }
+  '
+}
+
+resolve_md5_asset() {
+  local name candidate raw parsed
+  local -A seen=()
+  if [[ -n "$RELEASE_MD5" ]]; then
+    RELEASE_MD5=${RELEASE_MD5,,}
+    [[ "$RELEASE_MD5" =~ ^[0-9a-f]{32}$ ]] || die 'MCBOT_RELEASE_MD5 格式无效'
+    return 0
+  fi
+  for name in "${ASSET_NAME}.md5" 'MD5SUMS'; do
+    candidate="https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${name}"
+    if valid_https_url "$candidate"; then
+      seen["$candidate"]=1
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 8 --max-time 15 "$candidate" 2>/dev/null || true)
+      if [[ -n "$raw" ]]; then
+        parsed=$(extract_md5 "$raw")
+        if [[ "$parsed" =~ ^[0-9a-f]{32}$ ]]; then
+          RELEASE_MD5=$parsed
+          info "已从 GitHub 获取 MD5：${RELEASE_MD5}"
+          return 0
+        fi
+      fi
+    fi
+    while IFS= read -r candidate; do
+      [[ -z "${seen[$candidate]:-}" ]] || continue
+      seen["$candidate"]=1
+      valid_https_url "$candidate" || continue
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 20 "$candidate" 2>/dev/null || true)
+      [[ -n "$raw" ]] || continue
+      parsed=$(extract_md5 "$raw")
+      if [[ "$parsed" =~ ^[0-9a-f]{32}$ ]]; then
+        RELEASE_MD5=$parsed
+        info "已获取 Release MD5（镜像回退）：${RELEASE_MD5}"
+        return 0
+      fi
+    done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${name}")
+  done
+  return 1
 }
 
 extract_sha256() {
@@ -321,8 +370,17 @@ main() {
   resolve_release
   resolve_checksum_asset
   [[ "$RELEASE_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] || die 'Release SHA-256 无效'
+  resolve_md5_asset || warn '该 Release 未提供 .md5 文件，将仅使用 SHA-256 校验'
   download_asset || die '所有 GitHub/镜像下载地址均失败'
+  if [[ -n "$RELEASE_MD5" ]]; then
+    LOCAL_MD5=$(md5sum "$WORK_DIR/$ASSET_NAME" | awk '{print tolower($1)}')
+    info "校验部署包 MD5：GitHub=${RELEASE_MD5}，本地=${LOCAL_MD5}"
+    [[ "$LOCAL_MD5" == "$RELEASE_MD5" ]] || die "部署包 MD5 校验失败（期望 ${RELEASE_MD5}，实际 ${LOCAL_MD5}）"
+    info '部署包 MD5 校验通过'
+  fi
+  info "校验部署包 SHA-256：${RELEASE_SHA256}"
   printf '%s  %s\n' "$RELEASE_SHA256" "$WORK_DIR/$ASSET_NAME" | sha256sum -c - || die '部署包 SHA-256 校验失败'
+  info '部署包 SHA-256 校验通过'
   check_zip_paths
   unzip -q "$WORK_DIR/$ASSET_NAME" -d "$WORK_DIR"
   check_required_files
