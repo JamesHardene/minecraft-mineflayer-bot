@@ -298,15 +298,24 @@ fi
 chmod 0755 "$APP_DIR/src" "$APP_DIR/deploy"
 rm -f "$APP_DIR/src/profile-admin.js" /usr/local/sbin/mcbot-admin
 
-cat > /usr/local/sbin/mcbot-config <<EOF_CONFIG
+install_script_atomic() {
+  local target=$1
+  local mode=$2
+  local temp
+  temp=$(mktemp "${target}.tmp.XXXXXX")
+  cat > "$temp"
+  chown root:root "$temp"
+  chmod "$mode" "$temp"
+  mv -f "$temp" "$target"
+}
+
+install_script_atomic /usr/local/sbin/mcbot-config 0750 <<EOF_CONFIG
 #!/usr/bin/env bash
 set -Eeuo pipefail
 exec "$NODE_EXEC_PATH" "$APP_DIR/src/config-admin.js"
 EOF_CONFIG
-chown root:root /usr/local/sbin/mcbot-config
-chmod 0750 /usr/local/sbin/mcbot-config
 
-cat > /usr/local/sbin/mcbot-update <<'EOF_UPDATE'
+install_script_atomic /usr/local/sbin/mcbot-update 0750 <<'EOF_UPDATE'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
@@ -553,7 +562,9 @@ resolve_release
 resolve_checksum_asset
 [[ "$RELEASE_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] || die 'Release SHA-256 无效'
 download_asset || die '下载更新包失败'
+info "校验更新包 SHA-256：${RELEASE_SHA256}"
 printf '%s  %s\n' "$RELEASE_SHA256" "$WORK_DIR/$ASSET_NAME" | sha256sum -c - || die '更新包 SHA-256 校验失败'
+info '更新包 SHA-256 校验通过'
 check_zip_paths
 unzip -q "$WORK_DIR/$ASSET_NAME" -d "$WORK_DIR"
 check_required_files
@@ -562,10 +573,8 @@ info '开始应用更新（保留已有服务器配置）'
 "$WORK_DIR/minecraft-bot/install-minecraft-bot.sh"
 info "已更新到 $RELEASE_API_TAG"
 EOF_UPDATE
-chown root:root /usr/local/sbin/mcbot-update
-chmod 0750 /usr/local/sbin/mcbot-update
 
-cat > /usr/local/sbin/mcbot-uninstall <<'EOF_UNINSTALL'
+install_script_atomic /usr/local/sbin/mcbot-uninstall 0750 <<'EOF_UNINSTALL'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 systemctl disable --now minecraft-bot.service 2>/dev/null || true
@@ -575,7 +584,6 @@ rm -rf /opt/minecraft-bot /etc/minecraft-bot /var/lib/minecraft-bot
 userdel minecraft-bot 2>/dev/null || true
 groupdel minecraft-bot 2>/dev/null || true
 EOF_UNINSTALL
-chmod 0750 /usr/local/sbin/mcbot-uninstall
 
 valid_https_url() {
   local url=$1
@@ -630,29 +638,16 @@ if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
 fi
 
 info '检测 GitHub 直连和镜像连通性'
-github_direct_time=''
-github_direct_url='https://github.com'
 github_best_url=''
 github_best_time=''
-github_best_mirror_url=''
-github_best_mirror_time=''
 for candidate in "${GITHUB_CANDIDATES[@]}"; do
   valid_https_url "$candidate" || { warn "忽略无效的 GitHub 候选：$candidate"; continue; }
   probe_target="${candidate}/${GITHUB_PROBE_REPO}/${GITHUB_PROBE_SUFFIX}"
   result=$(probe_url "$probe_target" || true)
-
   if [[ -n "$result" ]]; then
     time_value=${result%% *}
     code_value=${result#* }
     info "GitHub 候选 $candidate：HTTP $code_value，最低耗时 ${time_value}s"
-    if [[ "$candidate" == "$github_direct_url" ]]; then
-      github_direct_time=$time_value
-    else
-      if [[ -z "$github_best_mirror_time" ]] || awk -v candidate="$time_value" -v current="$github_best_mirror_time" 'BEGIN { exit !(candidate < current) }'; then
-        github_best_mirror_url=$candidate
-        github_best_mirror_time=$time_value
-      fi
-    fi
     if [[ -z "$github_best_time" ]] || awk -v candidate="$time_value" -v current="$github_best_time" 'BEGIN { exit !(candidate < current) }'; then
       github_best_url=$candidate
       github_best_time=$time_value
@@ -662,15 +657,9 @@ for candidate in "${GITHUB_CANDIDATES[@]}"; do
   fi
 done
 
-if [[ -n "$github_direct_time" ]] && awk -v candidate="$github_direct_time" -v limit="$GITHUB_MAX_LATENCY" 'BEGIN { exit !(candidate <= limit) }'; then
-  GITHUB_BASE_URL=$github_direct_url
-  info "GitHub 直连质量可接受，使用 $GITHUB_BASE_URL"
-elif [[ -n "$github_best_mirror_url" ]]; then
-  GITHUB_BASE_URL=$github_best_mirror_url
-  warn "GitHub 直连不可用或质量较差，切换到镜像 $GITHUB_BASE_URL"
-elif [[ -n "$github_best_url" ]]; then
+if [[ -n "$github_best_url" ]]; then
   GITHUB_BASE_URL=$github_best_url
-  info "使用可访问的 GitHub 直连地址 $GITHUB_BASE_URL"
+  info "选择延迟最低的 GitHub 通道：$GITHUB_BASE_URL（${github_best_time}s）"
 else
   GITHUB_BASE_URL=''
   warn 'GitHub 不可用；本次安装没有依赖 GitHub 下载，继续探测 npm registry'
@@ -1015,7 +1004,7 @@ sed \
   "$SCRIPT_DIR/deploy/minecraft-bot.service" > "$SERVICE_FILE"
 chmod 0644 "$SERVICE_FILE"
 
-cat > /usr/local/bin/mcbot <<EOF_MCBOT
+install_script_atomic /usr/local/bin/mcbot 0755 <<EOF_MCBOT
 #!/usr/bin/env bash
 export MCBOT_STATUS_FILE="\${MCBOT_STATUS_FILE:-$DATA_DIR/status.json}"
 export MCBOT_CONTROL_SOCKET="\${MCBOT_CONTROL_SOCKET:-/run/minecraft-bot/control.sock}"
@@ -1023,7 +1012,6 @@ export MCBOT_CONFIG_ADMIN="\${MCBOT_CONFIG_ADMIN:-/usr/local/sbin/mcbot-config}"
 export MCBOT_UPDATE_HELPER="\${MCBOT_UPDATE_HELPER:-/usr/local/sbin/mcbot-update}"
 exec "$NODE_EXEC_PATH" "$APP_DIR/src/status-cli.js" "\$@"
 EOF_MCBOT
-chmod 0755 /usr/local/bin/mcbot
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
