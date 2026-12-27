@@ -16,6 +16,7 @@ const {
   MC_WIKI_TOOL_DEF,
   DEFAULT_WIKI_BASE_URL,
   normalizeWikiBaseUrl,
+  extractFocusKeywords,
   extractWikiQuery,
   searchMinecraftWiki
 } = require('./mc-wiki');
@@ -621,7 +622,32 @@ const aiPlayerHistories = new Map();
 const aiLastReplyAt = new Map();
 const aiInFlightPlayers = new Set();
 const aiGlobalRequestTimes = [];
+const aiToolCapabilityCache = new Map();
+const AI_TOOL_CAPABILITY_TTL_MS = 30 * 60 * 1000;
 let aiActiveRequests = 0;
+
+function getAiToolCacheKey() {
+  return `${config.aiApiUrl}|${config.aiProtocol}|${config.aiModel}`;
+}
+
+function getCachedAiToolCapability(now = Date.now()) {
+  const key = getAiToolCacheKey();
+  const entry = aiToolCapabilityCache.get(key);
+  if (!entry) return null;
+  if (now - entry.updatedAt > AI_TOOL_CAPABILITY_TTL_MS) {
+    aiToolCapabilityCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedAiToolCapability(mode, reason) {
+  aiToolCapabilityCache.set(getAiToolCacheKey(), {
+    mode,
+    reason,
+    updatedAt: Date.now()
+  });
+}
 
 function splitReplyChunks(text, maxChunkLength, maxChunks = 2) {
   const chars = Array.from(String(text || '').trim());
@@ -751,11 +777,12 @@ async function requestAiReply(sender, content, hooks = {}) {
     let promptWithWiki = config.aiSystemPrompt;
     const wikiIntent = extractWikiQuery(content, modeForPreSearch);
     if (wikiIntent) {
-      notifyWikiLookup(wikiIntent.query);
+      const searchInput = wikiIntent.rawQuery || wikiIntent.query || content;
       try {
-        const wikiRes = await searchMinecraftWiki(wikiIntent.query, {
+        const wikiRes = await searchMinecraftWiki(searchInput, {
           baseUrl: config.aiWikiBaseUrl,
-          timeoutMs: config.aiWikiTimeoutMs
+          timeoutMs: config.aiWikiTimeoutMs,
+          onLookup: (term) => notifyWikiLookup(term)
         });
         if (wikiRes && wikiRes.contextText) {
           wikiMethod = 'pre_search';
@@ -766,6 +793,7 @@ async function requestAiReply(sender, content, hooks = {}) {
           log('info', 'ai wiki context attached', {
             sender,
             query: wikiRes.query,
+            terms: wikiRes.terms || [],
             reason: wikiIntent.reason,
             titles: wikiTitles,
             cached: wikiRes.cached
@@ -797,74 +825,107 @@ async function requestAiReply(sender, content, hooks = {}) {
   let res;
   if (config.aiWikiMode === 'auto') {
     const autoWikiIntent = extractWikiQuery(content, 'auto');
-    const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后再简短自然作答，不要凭记忆猜测，也不要使用 Markdown。普通闲聊无需调用。`;
-    try {
-      res = await sendAiRequest({
-        apiUrl: config.aiApiUrl,
-        apiKey: config.aiApiKey,
-        protocol: config.aiProtocol,
-        model: config.aiModel,
-        systemPrompt: toolSystemPrompt,
-        messages,
-        tools: [MC_WIKI_TOOL_DEF],
-        firstRoundToolChoice: autoWikiIntent ? MC_WIKI_TOOL_DEF.name : 'auto',
-        maxToolRounds: 2,
-        onToolCall: async (toolName, args) => {
-          if (toolName !== 'search_minecraft_wiki') return '未知工具';
-          const q = String((args && args.query) || '').trim();
-          if (!q) return '查询关键词为空';
-          notifyWikiLookup(q);
-          try {
-            const wikiRes = await searchMinecraftWiki(q, {
-              baseUrl: config.aiWikiBaseUrl,
-              timeoutMs: config.aiWikiTimeoutMs
-            });
-            wikiMethod = 'tool_calling';
-            if (wikiRes && Array.isArray(wikiRes.pages)) {
-              for (const p of wikiRes.pages) {
-                if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
-              }
-            }
-            log('info', 'ai wiki tool called', {
-              sender,
-              query: q,
-              titles: wikiRes && wikiRes.pages ? wikiRes.pages.map((p) => p.title) : [],
-              cached: Boolean(wikiRes && wikiRes.cached)
-            });
-            return (wikiRes && wikiRes.contextText) || `未在中文 Minecraft Wiki 找到与 "${q}" 直接相关的词条。`;
-          } catch (err) {
-            log('warn', 'ai wiki tool lookup failed', {
-              sender,
-              query: q,
-              error: err && err.message ? err.message : String(err)
-            });
-            return `Wiki 查询失败：${err && err.message ? err.message : String(err)}`;
-          }
-        },
-        reasoningEffort: config.aiReasoningEffort,
-        serviceTier: config.aiServiceTier,
-        maxTokens: 260,
-        timeoutMs: config.aiTimeoutMs,
-        stream: false
-      });
-      if (autoWikiIntent && (!Array.isArray(res.toolCalls) || res.toolCalls.length === 0)) {
-        log('warn', 'ai tool calling returned 0 wiki calls for MC query, falling back to pre-search wiki', {
+    const cachedToolCap = getCachedAiToolCapability(now);
+    if (cachedToolCap && cachedToolCap.mode === 'pre_search') {
+      if (autoWikiIntent) {
+        log('info', 'ai tool calling skipped by circuit breaker, using pre-search wiki directly', {
           sender,
-          protocol: res.protocol || config.aiProtocol,
+          reason: cachedToolCap.reason,
           query: autoWikiIntent.query
         });
-        res = await runPreSearchFallback('auto');
       }
-    } catch (error) {
-      if (error && error.toolsUnsupported) {
-        log('warn', 'ai tool calling unsupported, falling back to pre-search wiki', {
-          sender,
-          protocol: error.protocol || config.aiProtocol,
-          error: error.message
+      res = await runPreSearchFallback('auto');
+    } else {
+      const effectiveToolProtocol = cachedToolCap && cachedToolCap.mode === 'chat_tools'
+        ? 'openai_chat'
+        : config.aiProtocol;
+      const focusKeywords = extractFocusKeywords(content);
+      const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后再简短自然作答，不要凭记忆猜测，也不要使用 Markdown。普通闲聊无需调用。`;
+      try {
+        res = await sendAiRequest({
+          apiUrl: config.aiApiUrl,
+          apiKey: config.aiApiKey,
+          protocol: effectiveToolProtocol,
+          model: config.aiModel,
+          systemPrompt: toolSystemPrompt,
+          messages,
+          tools: [MC_WIKI_TOOL_DEF],
+          firstRoundToolChoice: autoWikiIntent ? MC_WIKI_TOOL_DEF.name : 'auto',
+          downgradeOnSilentToolIgnore: effectiveToolProtocol !== 'openai_chat',
+          maxToolRounds: 2,
+          onToolCall: async (toolName, args) => {
+            if (toolName !== 'search_minecraft_wiki') return '未知工具';
+            const q = String((args && args.query) || '').trim();
+            if (!q) return '查询关键词为空';
+            try {
+              const wikiRes = await searchMinecraftWiki(q, {
+                baseUrl: config.aiWikiBaseUrl,
+                timeoutMs: config.aiWikiTimeoutMs,
+                focusKeywords,
+                onLookup: (term) => notifyWikiLookup(term)
+              });
+              wikiMethod = 'tool_calling';
+              if (wikiRes && Array.isArray(wikiRes.pages)) {
+                for (const p of wikiRes.pages) {
+                  if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
+                }
+              }
+              log('info', 'ai wiki tool called', {
+                sender,
+                query: q,
+                terms: (wikiRes && wikiRes.terms) || [],
+                titles: wikiRes && wikiRes.pages ? wikiRes.pages.map((p) => p.title) : [],
+                cached: Boolean(wikiRes && wikiRes.cached)
+              });
+              return (wikiRes && wikiRes.contextText) || `未在中文 Minecraft Wiki 找到与 "${q}" 直接相关的词条。`;
+            } catch (err) {
+              log('warn', 'ai wiki tool lookup failed', {
+                sender,
+                query: q,
+                error: err && err.message ? err.message : String(err)
+              });
+              return `Wiki 查询失败：${err && err.message ? err.message : String(err)}`;
+            }
+          },
+          reasoningEffort: config.aiReasoningEffort,
+          serviceTier: config.aiServiceTier,
+          maxTokens: 260,
+          timeoutMs: config.aiTimeoutMs,
+          stream: false
         });
-        res = await runPreSearchFallback('auto');
-      } else {
-        throw error;
+        if (res.toolDowngradedFrom === 'openai_responses' && res.protocol === 'openai_chat') {
+          setCachedAiToolCapability('chat_tools', 'responses_ignored_tools_chat_ok');
+          log('info', 'ai tool calling auto-downgraded from openai_responses to openai_chat', {
+            sender,
+            model: config.aiModel
+          });
+        }
+        if (autoWikiIntent && (!Array.isArray(res.toolCalls) || res.toolCalls.length === 0)) {
+          const cbReason = res.toolDowngradeAttempted
+            ? `responses_and_chat_${res.toolDowngradeResult || 'ignored'}`
+            : 'ignored_tools';
+          setCachedAiToolCapability('pre_search', cbReason);
+          log('warn', 'ai tool calling returned 0 wiki calls for MC query, caching circuit breaker and falling back to pre-search wiki', {
+            sender,
+            protocol: res.protocol || effectiveToolProtocol,
+            downgradeAttempted: Boolean(res.toolDowngradeAttempted),
+            downgradeResult: res.toolDowngradeResult || null,
+            query: autoWikiIntent.query
+          });
+          res = await runPreSearchFallback('auto');
+        }
+      } catch (error) {
+        if (error && error.toolsUnsupported) {
+          setCachedAiToolCapability('pre_search', 'tools_unsupported');
+          log('warn', 'ai tool calling unsupported, caching circuit breaker and falling back to pre-search wiki', {
+            sender,
+            protocol: error.protocol || effectiveToolProtocol,
+            error: error.message
+          });
+          res = await runPreSearchFallback('auto');
+        } else {
+          throw error;
+        }
       }
     }
   } else {
@@ -1034,6 +1095,7 @@ function handleControlRequest(client, request) {
     if (operation === 'clear_ai_history') {
       const cleared = aiPlayerHistories.size;
       aiPlayerHistories.clear();
+      aiToolCapabilityCache.clear();
       log('info', 'ai conversation histories cleared', { cleared });
       controlResponse(client, request, { ok: true, op: 'clear_ai_history', cleared });
       return;

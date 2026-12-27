@@ -6,13 +6,20 @@ const {
   AI_REASONING_EFFORTS,
   maskSecret,
   normalizeUrlInput,
+  analyzeAiUrl,
+  buildEndpoint,
   detectAiProvider,
+  executeWithTools,
+  isToolsUnsupportedError,
   sendAiRequest
 } = require('./ai-client');
 const {
   MC_WIKI_MODES,
+  MC_WIKI_TOOL_DEF,
   DEFAULT_WIKI_BASE_URL,
-  normalizeWikiBaseUrl
+  normalizeWikiBaseUrl,
+  extractFocusKeywords,
+  searchMinecraftWiki
 } = require('./mc-wiki');
 
 const configFile = '/etc/minecraft-bot/minecraft-bot.env';
@@ -307,8 +314,8 @@ function resolveRequestApiKey(request, savedValues) {
 }
 
 async function main(request) {
-  if (!request || !['get', 'update', 'ai_probe', 'ai_test'].includes(request.action)) {
-    fail('action must be get, update, ai_probe, or ai_test');
+  if (!request || !['get', 'update', 'ai_probe', 'ai_test', 'ai_tool_test'].includes(request.action)) {
+    fail('action must be get, update, ai_probe, ai_test, or ai_tool_test');
   }
   if (!fs.existsSync(configFile)) fail(`config file does not exist: ${configFile}`);
   const originalContent = fs.readFileSync(configFile, 'utf8');
@@ -347,6 +354,126 @@ async function main(request) {
       stream: true
     });
     return { ok: true, result };
+  }
+
+  if (request.action === 'ai_tool_test') {
+    const apiUrl = String(request.apiUrl !== undefined ? request.apiUrl : (values.MC_AI_API_URL || '')).trim();
+    const apiKey = resolveRequestApiKey(request, values);
+    const protocol = String(request.protocol || values.MC_AI_PROTOCOL || 'auto').trim().toLowerCase();
+    const model = String(request.model || values.MC_AI_MODEL || 'gpt-4o-mini').trim();
+    const reasoningEffort = String(request.reasoningEffort !== undefined ? request.reasoningEffort : (values.MC_AI_REASONING_EFFORT || '')).trim();
+    const serviceTier = String(request.serviceTier !== undefined ? request.serviceTier : (values.MC_AI_SERVICE_TIER || '')).trim();
+    const timeoutSec = Number(request.timeoutSeconds || values.MC_AI_TIMEOUT_SECONDS || 45);
+    const timeoutMs = Math.max(5000, Math.min(180000, (Number.isFinite(timeoutSec) ? timeoutSec : 45) * 1000));
+    const wikiBaseUrl = normalizeWikiBaseUrl(request.wikiBaseUrl || values.MC_AI_WIKI_BASE_URL || DEFAULT_WIKI_BASE_URL);
+    const wikiTimeoutSec = Number(request.wikiTimeoutSeconds || values.MC_AI_WIKI_TIMEOUT_SECONDS || 5);
+    const wikiTimeoutMs = Math.max(2000, Math.min(15000, (Number.isFinite(wikiTimeoutSec) ? wikiTimeoutSec : 5) * 1000));
+    const prompt = String(request.prompt || '下半砖铺一层地毯能避免小黑瞬移上面吗？').trim();
+    const focusKeywords = extractFocusKeywords(prompt);
+
+    const urlInfo = analyzeAiUrl(apiUrl);
+    const requested = protocol && protocol !== 'auto'
+      ? protocol
+      : (urlInfo.detectedProtocol || 'openai_responses');
+    const protocolsToTest = requested === 'openai_responses'
+      ? ['openai_responses', 'openai_chat']
+      : [requested];
+
+    const systemPrompt = `你是一个 Minecraft 助手。必须先调用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${wikiBaseUrl}）核实后再用简短中文回答，不要使用 Markdown。`;
+    const results = [];
+
+    for (const proto of protocolsToTest) {
+      const started = Date.now();
+      const endpoint = buildEndpoint(apiUrl, proto, model, false);
+      const calledTools = [];
+      try {
+        const res = await executeWithTools({
+          apiUrl,
+          apiKey,
+          protocol: proto,
+          model,
+          systemPrompt,
+          messages: [{ role: 'user', content: prompt }],
+          tools: [MC_WIKI_TOOL_DEF],
+          firstRoundToolChoice: MC_WIKI_TOOL_DEF.name,
+          maxToolRounds: 2,
+          onToolCall: async (toolName, args) => {
+            if (toolName !== 'search_minecraft_wiki') return '未知工具';
+            const q = String((args && args.query) || '').trim();
+            if (!q) return '查询关键词为空';
+            const wikiRes = await searchMinecraftWiki(q, {
+              baseUrl: wikiBaseUrl,
+              timeoutMs: wikiTimeoutMs,
+              focusKeywords
+            });
+            const titles = wikiRes && Array.isArray(wikiRes.pages) ? wikiRes.pages.map((p) => p.title) : [];
+            calledTools.push({ name: toolName, query: q, titles, cached: Boolean(wikiRes && wikiRes.cached) });
+            return (wikiRes && wikiRes.contextText) || `未在中文 Minecraft Wiki 找到与 "${q}" 直接相关的词条。`;
+          },
+          reasoningEffort,
+          serviceTier,
+          maxTokens: 220,
+          timeoutMs,
+          stream: false
+        });
+        const elapsedMs = Math.max(1, Date.now() - started);
+        const supported = calledTools.length > 0;
+        results.push({
+          protocol: proto,
+          endpoint,
+          status: supported ? 'supported' : 'silent_ignore',
+          supported,
+          elapsedMs,
+          toolCalls: calledTools,
+          reply: res.reply || '',
+          error: null
+        });
+      } catch (error) {
+        const elapsedMs = Math.max(1, Date.now() - started);
+        results.push({
+          protocol: proto,
+          endpoint,
+          status: isToolsUnsupportedError(error) ? 'unsupported' : 'error',
+          supported: false,
+          elapsedMs,
+          toolCalls: calledTools,
+          reply: '',
+          error: error && error.message ? error.message : String(error)
+        });
+      }
+    }
+
+    const respRes = results.find((r) => r.protocol === 'openai_responses');
+    const chatRes = results.find((r) => r.protocol === 'openai_chat');
+    let recommendedProtocol = null;
+    let recommendation = '';
+    if (respRes && respRes.supported) {
+      recommendedProtocol = 'openai_responses';
+      recommendation = 'OpenAI Responses 原生支持工具调用，可直接保持当前配置。';
+    } else if (chatRes && chatRes.supported) {
+      recommendedProtocol = 'openai_chat';
+      recommendation = respRes
+        ? 'OpenAI Responses 忽略/不支持 tools，但 Chat Completions 正常支持！建议将协议固定为 openai_chat 以省去降级耗时。'
+        : 'OpenAI Chat Completions 正常支持工具调用。';
+    } else if (results.some((r) => r.supported)) {
+      const okItem = results.find((r) => r.supported);
+      recommendedProtocol = okItem.protocol;
+      recommendation = `${okItem.protocol} 正常支持工具调用。`;
+    } else {
+      recommendation = '当前网关/模型未响应工具调用，运行时会自动熔断并直走优化后的前置 Wiki 检索（不浪费首轮等待时间）。';
+    }
+
+    return {
+      ok: true,
+      toolTest: {
+        prompt,
+        model,
+        wikiBaseUrl,
+        results,
+        recommendedProtocol,
+        recommendation
+      }
+    };
   }
 
   const input = request.values;

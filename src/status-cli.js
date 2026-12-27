@@ -1014,7 +1014,74 @@ async function pickWikiModeInteractive(currentValue) {
   return currentValue;
 }
 
+async function runAiToolTestInteractive(draft, secretState) {
+  if (!draft.MC_AI_API_URL) {
+    process.stdout.write(`${paint('33', '请先配置 API 地址后再进行工具调用自测。')}\n`);
+    return null;
+  }
+  const sampleDefault = '下半砖铺一层地毯能避免小黑瞬移上面吗？';
+  const customPrompt = await promptLine(`输入测试问题（回车使用默认 "${sampleDefault}"）：`);
+  if (customPrompt === null) return null;
+  const prompt = customPrompt || sampleDefault;
+
+  process.stdout.write(`\n正在测试工具调用 (Tool Calling + zh.minecraft.wiki)，模型：${draft.MC_AI_MODEL || 'gpt-4o-mini'}，协议：${draft.MC_AI_PROTOCOL || 'auto'}...\n`);
+  try {
+    const res = configAdminRequest(buildAiAdminPayload('ai_tool_test', draft, secretState, {
+      prompt,
+      wikiBaseUrl: draft.MC_AI_WIKI_BASE_URL || DEFAULT_WIKI_BASE_URL,
+      wikiTimeoutSeconds: Number(draft.MC_AI_WIKI_TIMEOUT_SECONDS || 5)
+    }));
+    const report = res.toolTest;
+    if (!report || !Array.isArray(report.results)) {
+      process.stdout.write(`${paint('33', '未返回有效自测结果。')}\n`);
+      return null;
+    }
+
+    process.stdout.write(`\n${paint('1;36', '工具调用自测结果')}（测试问题：${report.prompt}）\n`);
+    for (const item of report.results) {
+      const protoLabel = AI_PROTOCOL_LABELS[item.protocol] || item.protocol;
+      let statusBadge;
+      if (item.status === 'supported') statusBadge = paint('1;32', '✓ 支持工具调用');
+      else if (item.status === 'silent_ignore') statusBadge = paint('33', '⚠ 静默忽略 tools（返回 200 但未调用工具）');
+      else if (item.status === 'unsupported') statusBadge = paint('31', '✗ 接口不支持 tools');
+      else statusBadge = paint('31', '✗ 请求出错');
+
+      process.stdout.write(`  • ${protoLabel}：${statusBadge}（${(item.elapsedMs / 1000).toFixed(2)} s）\n`);
+      process.stdout.write(`    地址：${paint('90', item.endpoint)}\n`);
+      if (Array.isArray(item.toolCalls) && item.toolCalls.length > 0) {
+        const callsText = item.toolCalls
+          .map((c) => `${c.name}("${c.query}") -> [${(c.titles || []).join(', ') || '无命中'}]`)
+          .join('；');
+        process.stdout.write(`    工具调用：${paint('36', callsText)}\n`);
+      }
+      if (item.reply) {
+        process.stdout.write(`    回答预览：${item.reply.slice(0, 140)}${item.reply.length > 140 ? '…' : ''}\n`);
+      }
+      if (item.error) {
+        process.stdout.write(`    错误信息：${paint('31', item.error)}\n`);
+      }
+    }
+
+    if (report.recommendation) {
+      process.stdout.write(`\n  ${paint('1;33', '建议：')}${report.recommendation}\n`);
+    }
+
+    if (report.recommendedProtocol === 'openai_chat' && draft.MC_AI_PROTOCOL !== 'openai_chat') {
+      const lockChat = await promptLine('是否将协议固定为 OpenAI Chat Completions (/v1/chat/completions)？[Y/n]：');
+      if (lockChat === '' || (lockChat && ['y', 'yes'].includes(lockChat.toLowerCase()))) {
+        draft.MC_AI_PROTOCOL = 'openai_chat';
+        process.stdout.write(`${paint('32', '已切换协议为 openai_chat（请按 s 保存并重启服务生效）。')}\n`);
+      }
+    }
+    return report;
+  } catch (error) {
+    process.stdout.write(`${paint('31', `✗ 工具调用自测失败：${error.message}`)}\n`);
+    return null;
+  }
+}
+
 async function testWikiLookupInteractive(draft) {
+
   const sampleDefault = '信标';
   const q = await promptLine(`输入要查询的 Minecraft Wiki 关键词（回车测试 "${sampleDefault}"）：`);
   const keyword = q || sampleDefault;
@@ -1107,7 +1174,7 @@ async function aiMenu() {
       const line = ` ${indexText}. ${field.label}：${shown}`;
       process.stdout.write(`${modified ? paint('1;33', line) : line}\n`);
     });
-    process.stdout.write(`  ${paint('90', '[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | k 测试Wiki | p 测试私信 | c 清空上下文]')}\n`);
+    process.stdout.write(`  ${paint('90', '[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | f 工具自测 | k 测试Wiki | p 测试私信 | c 清空上下文]')}\n`);
     process.stdout.write(`  ${paint('90', '[编号单项修改 | s 保存并重启 | 0 返回主菜单]')}\n`);
 
     let input;
@@ -1130,6 +1197,10 @@ async function aiMenu() {
       }
       if (lower === 't') {
         await runAiLiveTest(draft, secretState, true);
+        continue;
+      }
+      if (lower === 'f') {
+        await runAiToolTestInteractive(draft, secretState);
         continue;
       }
       if (lower === 'm') {

@@ -908,8 +908,16 @@ async function sendAiRequest(options) {
     ? options.protocol
     : (info.detectedProtocol || 'openai_responses');
 
-  const allowChatFallback = (options.protocol === 'auto' || !options.protocol || (requested === 'openai_responses' && info.kind !== 'full'));
+  const allowChatFallback = options.allowChatFallback !== undefined
+    ? Boolean(options.allowChatFallback)
+    : (options.protocol === 'auto' || !options.protocol || (requested === 'openai_responses' && info.kind !== 'full'));
   const useTools = !options.stream && Array.isArray(options.tools) && options.tools.length > 0 && typeof options.onToolCall === 'function';
+  const forcedTool = useTools && Boolean(options.firstRoundToolChoice) && options.firstRoundToolChoice !== 'auto';
+  const tryChatOnToolIssue = forcedTool && requested === 'openai_responses' && options.downgradeOnSilentToolIgnore !== false;
+  const baseTimeoutMs = Number(options.timeoutMs) || 45000;
+  const startedAt = Date.now();
+  const remainingTimeout = () => Math.max(8000, baseTimeoutMs - (Date.now() - startedAt));
+
   const runner = (proto, extra = {}) => (
     useTools && !extra.disableTools
       ? executeWithTools({ ...options, ...extra, protocol: proto })
@@ -919,13 +927,67 @@ async function sendAiRequest(options) {
   try {
     const res = await runner(requested);
     if (!res.reply) throw new Error('AI API 返回了空内容');
-    return { ...res, fallbackUsed: null, toolsUnsupported: false };
-  } catch (error) {
-    if (requested === 'openai_responses' && allowChatFallback && shouldFallbackToChat(error)) {
+
+    const toolCallCount = Array.isArray(res.toolCalls) ? res.toolCalls.length : 0;
+    if (tryChatOnToolIssue && toolCallCount === 0) {
       try {
-        const res = await runner('openai_chat');
+        const chatRes = await runner('openai_chat', { timeoutMs: remainingTimeout() });
+        const chatToolCount = Array.isArray(chatRes.toolCalls) ? chatRes.toolCalls.length : 0;
+        if (chatRes.reply && chatToolCount > 0) {
+          return {
+            ...chatRes,
+            fallbackUsed: 'openai_chat',
+            toolDowngradedFrom: 'openai_responses',
+            toolsUnsupported: false,
+            toolsSilentIgnored: false
+          };
+        }
+        return {
+          ...res,
+          fallbackUsed: null,
+          toolsUnsupported: false,
+          toolsSilentIgnored: true,
+          toolDowngradeAttempted: true,
+          toolDowngradeResult: 'silent_ignore'
+        };
+      } catch (chatErr) {
+        return {
+          ...res,
+          fallbackUsed: null,
+          toolsUnsupported: false,
+          toolsSilentIgnored: true,
+          toolDowngradeAttempted: true,
+          toolDowngradeResult: isToolsUnsupportedError(chatErr) ? 'unsupported' : 'error',
+          toolDowngradeError: chatErr && chatErr.message ? chatErr.message : String(chatErr)
+        };
+      }
+    }
+
+    return {
+      ...res,
+      fallbackUsed: null,
+      toolsUnsupported: false,
+      toolsSilentIgnored: forcedTool && toolCallCount === 0
+    };
+  } catch (error) {
+    const canTryChatOnError = requested === 'openai_responses' && (
+      (allowChatFallback && shouldFallbackToChat(error))
+      || (tryChatOnToolIssue && isToolsUnsupportedError(error))
+    );
+    if (canTryChatOnError) {
+      const downgradedForTools = useTools && isToolsUnsupportedError(error);
+      try {
+        const res = await runner('openai_chat', { timeoutMs: remainingTimeout() });
         if (!res.reply) throw new Error('AI API 返回了空内容');
-        return { ...res, fallbackUsed: 'openai_chat', toolsUnsupported: false };
+        const chatToolCount = Array.isArray(res.toolCalls) ? res.toolCalls.length : 0;
+        return {
+          ...res,
+          fallbackUsed: 'openai_chat',
+          toolDowngradedFrom: downgradedForTools ? 'openai_responses' : null,
+          toolsUnsupported: false,
+          toolsSilentIgnored: forcedTool && chatToolCount === 0,
+          toolDowngradeAttempted: downgradedForTools
+        };
       } catch (chatErr) {
         if (useTools && isToolsUnsupportedError(chatErr)) {
           const err = new Error(chatErr.message);
@@ -1039,6 +1101,8 @@ module.exports = {
   analyzeAiUrl,
   buildEndpoint,
   detectAiProvider,
+  executeWithTools,
+  isToolsUnsupportedError,
   sendAiRequest,
   parseIncomingWhisper
 };
