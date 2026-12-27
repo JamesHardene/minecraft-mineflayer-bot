@@ -549,30 +549,43 @@ const ADVANCED_CONFIG_FIELDS = [
 
 async function editConfigMenu() {
   const current = configAdminRequest({ action: 'get' });
+  const original = { ...current.values };
   const draft = { ...current.values };
   const secretState = {
     password: { configured: Boolean(current.passwordConfigured), action: undefined, value: '' },
     aiApiKey: { configured: Boolean(current.aiApiKeyConfigured), action: undefined, value: '' }
   };
-  let dirty = false;
+  const allFields = [...BASIC_CONFIG_FIELDS, ...ADVANCED_CONFIG_FIELDS];
+  const isFieldModified = (field) => {
+    if (field.secret) {
+      const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
+      return Boolean(secretState[sKey].action);
+    }
+    return String(draft[field.key] ?? '') !== String(original[field.key] ?? '');
+  };
   let showAdvanced = false;
 
   while (true) {
-    const fields = showAdvanced ? [...BASIC_CONFIG_FIELDS, ...ADVANCED_CONFIG_FIELDS] : BASIC_CONFIG_FIELDS;
-    process.stdout.write(`\n${paint('1;36', '编辑配置')}${dirty ? paint('33', '（有未保存修改）') : ''}\n`);
+    const fields = showAdvanced ? allFields : BASIC_CONFIG_FIELDS;
+    const dirtyCount = allFields.filter(isFieldModified).length;
+    const dirty = dirtyCount > 0;
+    process.stdout.write(`\n${paint('1;36', '编辑配置')}${dirty ? paint('33', `（有 ${dirtyCount} 项未保存修改）`) : ''}\n`);
     fields.forEach((field, idx) => {
+      const modified = isFieldModified(field);
       let shown;
       if (field.secret) {
         const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
         const s = secretState[sKey];
-        if (s.action === 'set') shown = paint('33', '已修改（待保存）');
-        else if (s.action === 'clear') shown = paint('33', '将清除（待保存）');
+        if (s.action === 'set') shown = '已修改（待保存）';
+        else if (s.action === 'clear') shown = '将清除（待保存）';
         else shown = s.configured ? '已配置' : '未配置';
       } else {
         const raw = draft[field.key] ?? '';
         shown = field.display ? field.display(raw) : (raw || field.fallback || '-');
       }
-      process.stdout.write(`  ${String(idx + 1).padStart(2, ' ')}. ${field.label}：${shown}\n`);
+      const indexText = modified ? `*${idx + 1}`.padStart(3, ' ') : String(idx + 1).padStart(3, ' ');
+      const line = ` ${indexText}. ${field.label}：${shown}`;
+      process.stdout.write(`${modified ? paint('1;33', line) : line}\n`);
     });
     const advHint = showAdvanced ? 'a 收起高级/AI项' : 'a 展开高级/AI项';
     process.stdout.write(`  ${paint('90', `[编号修改 | ${advHint} | s 保存并重启 | 0 取消返回]`)}\n`);
@@ -635,19 +648,16 @@ async function editConfigMenu() {
           s.action = 'clear';
           s.value = '';
           s.configured = false;
-          dirty = true;
         } else if (val) {
           s.action = 'set';
           s.value = val;
           s.configured = true;
-          dirty = true;
         }
       } else {
         const cur = draft[field.key] || field.fallback || '';
         const next = await promptLine(`${field.label} [${cur || '-'}]：`);
         if (next !== null && next !== '') {
           draft[field.key] = field.normalize ? field.normalize(next) : next;
-          dirty = true;
         }
       }
     } catch (error) {
@@ -656,6 +666,7 @@ async function editConfigMenu() {
     }
   }
 }
+
 
 function normalizeVersionTag(raw) {
   const text = String(raw || '').trim();
