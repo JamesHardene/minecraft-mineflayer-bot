@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const net = require('net');
+const path = require('path');
 const readline = require('readline');
 const { spawn, spawnSync } = require('child_process');
 
@@ -9,6 +10,8 @@ const statusFile = process.env.MCBOT_STATUS_FILE || '/var/lib/minecraft-bot/stat
 const controlSocket = process.env.MCBOT_CONTROL_SOCKET || '/run/minecraft-bot/control.sock';
 const serviceName = process.env.MCBOT_SERVICE_NAME || 'minecraft-bot.service';
 const configAdmin = process.env.MCBOT_CONFIG_ADMIN || '/usr/local/sbin/mcbot-config';
+const updateHelper = process.env.MCBOT_UPDATE_HELPER || '/usr/local/sbin/mcbot-update';
+const githubRepo = process.env.MCBOT_GITHUB_REPO || 'JamesHardene/minecraft-mineflayer-bot';
 const refreshMs = 2000;
 let readlineInterface = null;
 const controlTimeoutMs = 10000;
@@ -628,6 +631,63 @@ async function editConfigMenu() {
   }
 }
 
+function normalizeVersionTag(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  return text.startsWith('v') ? text : `v${text}`;
+}
+
+function readAppVersion() {
+  const appRoot = path.resolve(__dirname, '..');
+  try {
+    const raw = fs.readFileSync(path.join(appRoot, 'VERSION'), 'utf8').trim();
+    if (raw) return normalizeVersionTag(raw);
+  } catch {}
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+    if (pkg && pkg.version) return normalizeVersionTag(pkg.version);
+  } catch {}
+  return 'unknown';
+}
+
+function compareSemver(a, b) {
+  const parse = (v) => String(v || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => Number(n) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+async function fetchLatestReleaseTag() {
+  const apiUrl = `https://api.github.com/repos/${githubRepo}/releases/latest`;
+  try {
+    const res = await fetch(apiUrl, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'minecraft-bot-cli' },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data.tag_name === 'string' && data.tag_name.trim()) {
+        return normalizeVersionTag(data.tag_name);
+      }
+    }
+  } catch {}
+  const res = await fetch(`https://github.com/${githubRepo}/releases/latest`, {
+    redirect: 'follow',
+    headers: { 'User-Agent': 'minecraft-bot-cli' },
+    signal: AbortSignal.timeout(10000)
+  });
+  const match = String(res.url || '').match(/\/releases\/tag\/([^/?#]+)/);
+  if (match && match[1]) return normalizeVersionTag(match[1]);
+  throw new Error('无法从 GitHub 获取最新 Release 版本');
+}
+
+const appVersion = readAppVersion();
+
 function printCompactHeader() {
   const svc = readServiceState();
   const status = readStatus();
@@ -636,11 +696,63 @@ function printCompactHeader() {
   const players = status.onlinePlayers == null ? '-' : `${status.onlinePlayers}人`;
   const svcBadge = svc.active === 'active' ? paint('32', svc.active) : paint('31', svc.active);
 
-  process.stdout.write(`\n${paint('1;36', 'Mineflayer 机器人')}  状态: ${statusLabel(status.status)}  服务: ${svcBadge} (${svc.enabled})\n`);
+  process.stdout.write(`\n${paint('1;36', 'Mineflayer 机器人')} ${paint('33', appVersion)}  状态: ${statusLabel(status.status)}  服务: ${svcBadge} (${svc.enabled})\n`);
   process.stdout.write(`用户: ${valueOrDash(status.botUsername)} | 地址: ${addr} | 延迟: ${latency} | 在线: ${players}\n`);
   if (status.kickedReason) process.stdout.write(`${paint('31', `踢出: ${status.kickedReason}`)}\n`);
   else if (status.lastError) process.stdout.write(`${paint('31', `错误: ${status.lastError}`)}\n`);
   return svc;
+}
+
+async function updateMenu() {
+  process.stdout.write(`当前版本：${paint('33', appVersion)}\n`);
+  process.stdout.write('正在检查 GitHub 最新版本...\n');
+  let latestTag = null;
+  try {
+    latestTag = await fetchLatestReleaseTag();
+  } catch (error) {
+    process.stdout.write(`${paint('33', `检查最新版本失败：${error.message}`)}\n`);
+  }
+
+  let promptText = '是否立即拉取最新版本并更新（保留已有配置）？[y/N]：';
+  let defaultYes = false;
+  if (latestTag) {
+    const cmp = appVersion === 'unknown' ? -1 : compareSemver(appVersion, latestTag);
+    if (cmp >= 0) {
+      process.stdout.write(`${paint('32', `当前已是最新版本（${latestTag}）。`)}\n`);
+      promptText = `是否仍要强制重新安装 ${latestTag}？[y/N]：`;
+      defaultYes = false;
+    } else {
+      process.stdout.write(`发现新版本：${paint('32', latestTag)}（当前 ${appVersion}）\n`);
+      promptText = `是否立即更新到 ${latestTag} 并重启服务（保留已有配置）？[Y/n]：`;
+      defaultYes = true;
+    }
+  }
+
+  let answer;
+  try {
+    answer = await promptLine(promptText);
+  } catch (error) {
+    if (error.cancelled) { process.stdout.write('已取消更新。\n'); return; }
+    throw error;
+  }
+  if (answer === null) { process.stdout.write('已取消更新。\n'); return; }
+  const normalized = answer.toLowerCase();
+  const confirmed = defaultYes ? (normalized === '' || normalized === 'y' || normalized === 'yes') : (normalized === 'y' || normalized === 'yes');
+  if (!confirmed) {
+    process.stdout.write('已取消更新。\n');
+    return;
+  }
+  if (!fs.existsSync(updateHelper)) {
+    throw new Error(`找不到更新脚本：${updateHelper}；请使用 install.sh 手动重新安装一次`);
+  }
+  const isRoot = process.getuid && process.getuid() === 0;
+  const command = isRoot ? updateHelper : 'sudo';
+  const args = isRoot ? (latestTag ? [latestTag] : []) : (latestTag ? [updateHelper, latestTag] : [updateHelper]);
+  const result = spawnSync(command, args, { stdio: 'inherit' });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error('更新失败');
+  process.stdout.write(`${paint('32', '更新完成！请重新运行 mcbot 使用新版本。')}\n`);
+  process.exit(0);
 }
 
 async function uninstallMenu() {
@@ -668,7 +780,7 @@ async function mainMenu() {
     process.stdout.write(
       `  1. 进入对话    2. 详细状态    3. 编辑配置\n` +
       `  4. 查看日志    5. ${toggleLabel}    6. 重启服务\n` +
-      `  7. 卸载        0. 退出        ${paint('90', '(回车刷新)')}\n`
+      `  7. 检查更新    8. 卸载        0. 退出        ${paint('90', '(回车刷新)')}\n`
     );
     let choice;
     try {
@@ -691,7 +803,8 @@ async function mainMenu() {
       } else if (choice === '6') {
         runSystemctl('restart');
         process.stdout.write('服务已重启。\n');
-      } else if (choice === '7') await uninstallMenu();
+      } else if (choice === '7') await updateMenu();
+      else if (choice === '8') await uninstallMenu();
       else process.stdout.write('无效选项。\n');
     } catch (error) {
       if (!error.cancelled) process.stderr.write(`[mcbot] ${error.message}\n`);
@@ -767,10 +880,18 @@ async function main() {
     case 'logs':
       followLogs();
       return;
+    case 'update':
+      await updateMenu();
+      return;
+    case 'version':
+    case '--version':
+    case '-v':
+      process.stdout.write(`${appVersion}\n`);
+      return;
     case 'help':
     case '--help':
     case '-h':
-      process.stdout.write('用法：mcbot [once|say TEXT|command CMD|chat|start|stop|restart|logs|help]\n');
+      process.stdout.write('用法：mcbot [once|say TEXT|command CMD|chat|start|stop|restart|logs|update|version|help]\n');
       process.stdout.write('无参数运行会进入数字菜单；菜单 1 同时支持普通聊天和 /Minecraft 指令。\n');
       return;
     default:

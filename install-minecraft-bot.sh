@@ -292,6 +292,9 @@ for source in "${required_sources[@]}"; do
     install -o root -g root -m 0644 "$SCRIPT_DIR/$source" "$destination"
   fi
 done
+if [[ -f "$SCRIPT_DIR/VERSION" && "$SCRIPT_DIR/VERSION" != "$APP_DIR/VERSION" ]]; then
+  install -o root -g root -m 0644 "$SCRIPT_DIR/VERSION" "$APP_DIR/VERSION"
+fi
 chmod 0755 "$APP_DIR/src" "$APP_DIR/deploy"
 rm -f "$APP_DIR/src/profile-admin.js" /usr/local/sbin/mcbot-admin
 
@@ -303,11 +306,216 @@ EOF_CONFIG
 chown root:root /usr/local/sbin/mcbot-config
 chmod 0750 /usr/local/sbin/mcbot-config
 
+cat > /usr/local/sbin/mcbot-update <<'EOF_UPDATE'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+REPO=${MCBOT_GITHUB_REPO:-JamesHardene/minecraft-mineflayer-bot}
+RELEASE_TAG=${1:-${MCBOT_RELEASE_TAG:-latest}}
+RELEASE_SHA256=${MCBOT_RELEASE_SHA256:-}
+ASSET_NAME=minecraft-bot-debian.zip
+WORK_DIR=''
+
+info() { printf '[mcbot-update] %s\n' "$*"; }
+warn() { printf '[mcbot-update] 警告：%s\n' "$*" >&2; }
+die() { printf '[mcbot-update] 错误：%s\n' "$*" >&2; exit 1; }
+cleanup() {
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    rm -rf -- "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT
+
+[[ "$(id -u)" -eq 0 ]] || die '请使用 root 或 sudo 运行更新脚本'
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'MCBOT_GITHUB_REPO 格式无效'
+
+valid_https_url() {
+  local url=$1
+  [[ "$url" == https://* ]] || return 1
+  [[ "$url" != *$'\n'* && "$url" != *$'\r'* && "$url" != *[[:space:]]* ]]
+}
+
+ensure_tools() {
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v unzip >/dev/null 2>&1 || missing+=(unzip)
+  command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
+  command -v awk >/dev/null 2>&1 || missing+=(awk)
+  command -v sed >/dev/null 2>&1 || missing+=(sed)
+  if ((${#missing[@]})); then
+    command -v apt-get >/dev/null 2>&1 || die "缺少工具：${missing[*]}；请先安装后重试"
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates unzip coreutils gawk sed
+  fi
+}
+
+github_release_urls() {
+  local suffix=$1
+  local item url
+  local -A seen=()
+  if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
+    local mirrors=()
+    IFS=',' read -r -a mirrors <<< "$MCBOT_GITHUB_MIRRORS"
+    for item in "${mirrors[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      item="${item%/}"
+      [[ -n "$item" ]] || continue
+      url="${item}/${REPO}/${suffix}"
+      if [[ -z "${seen[$url]:-}" ]]; then
+        seen["$url"]=1
+        printf '%s\n' "$url"
+      fi
+    done
+  fi
+  url="https://github.com/${REPO}/${suffix}"
+  if [[ -z "${seen[$url]:-}" ]]; then
+    seen["$url"]=1
+    printf '%s\n' "$url"
+  fi
+}
+
+resolve_release() {
+  local api_url json tag candidate effective_url
+  if [[ "$RELEASE_TAG" != 'latest' ]]; then
+    [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die 'MCBOT_RELEASE_TAG 格式无效'
+    RELEASE_API_TAG=$RELEASE_TAG
+    return
+  fi
+  api_url="https://api.github.com/repos/${REPO}/releases/latest"
+  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$api_url" 2>/dev/null || true)
+  if [[ -n "$json" ]]; then
+    tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  fi
+  if [[ -z "${tag:-}" ]]; then
+    warn '无法通过 GitHub API 获取 latest Release，尝试通过页面跳转解析'
+    while IFS= read -r candidate; do
+      valid_https_url "$candidate" || continue
+      effective_url=$(curl --proto '=https' --proto-redir '=https' -fsSLI --retry 2 --connect-timeout 10 --max-time 20 \
+        -o /dev/null -w '%{url_effective}' "$candidate" 2>/dev/null || true)
+      if [[ "$effective_url" =~ /releases/tag/([^/?#]+) ]]; then
+        tag=${BASH_REMATCH[1]}
+        break
+      fi
+    done < <(github_release_urls 'releases/latest')
+  fi
+  [[ -n "${tag:-}" ]] || die '无法获取最新 Release；请检查网络或手动指定版本后重试'
+  [[ "$tag" != *'/'* && "$tag" != *'..'* ]] || die 'GitHub Release tag 无效'
+  RELEASE_API_TAG=$tag
+  info "目标版本：$RELEASE_API_TAG"
+}
+
+extract_sha256() {
+  local content=$1
+  printf '%s\n' "$content" | awk -v target="$ASSET_NAME" '
+    $0 ~ target && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { match($0, /[0-9A-Fa-f]{64}/); print substr($0, RSTART, 64); exit }
+    NR == 1 && $0 ~ /^[[:space:]]*[0-9A-Fa-f]{64}/ { match($0, /[0-9A-Fa-f]{64}/); print substr($0, RSTART, 64); exit }
+  '
+}
+
+resolve_checksum_asset() {
+  local api_url json name candidate raw digest parsed
+  local checksum_names=()
+  [[ -n "$RELEASE_SHA256" ]] && return 0
+  api_url="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_API_TAG}"
+  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$api_url" 2>/dev/null || true)
+  if [[ -n "$json" ]]; then
+    digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
+      /"name"[[:space:]]*:/ { in_asset = ($0 ~ "\\\"" target "\\\"") }
+      in_asset && /"digest"[[:space:]]*:/ {
+        if (match($0, /sha256:[0-9A-Fa-f]{64}/)) { print substr($0, RSTART + 7, 64); exit }
+      }
+      in_asset && /^[[:space:]]*}/ { in_asset = 0 }
+    ')
+    if [[ "$digest" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+      RELEASE_SHA256=$digest
+      return 0
+    fi
+    name=$(printf '%s' "$json" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(minecraft-bot-debian\.zip\.sha256\|SHA256SUMS\)".*/\1/p' | head -n 1)
+    if [[ -n "$name" ]]; then
+      checksum_names=("$name")
+    fi
+  fi
+  if ((${#checksum_names[@]} == 0)); then
+    checksum_names=("${ASSET_NAME}.sha256" 'SHA256SUMS')
+  fi
+  for name in "${checksum_names[@]}"; do
+    while IFS= read -r candidate; do
+      valid_https_url "$candidate" || continue
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$candidate" 2>/dev/null || true)
+      [[ -n "$raw" ]] || continue
+      parsed=$(extract_sha256 "$raw")
+      if [[ "$parsed" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+        RELEASE_SHA256=$parsed
+        return 0
+      fi
+    done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${name}")
+  done
+  die '无法获取或下载 Release 校验和'
+}
+
+download_asset() {
+  local candidate
+  while IFS= read -r candidate; do
+    valid_https_url "$candidate" || continue
+    info "下载更新包：$candidate"
+    if curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 10 --max-time 180 \
+      -o "$WORK_DIR/$ASSET_NAME" "$candidate"; then
+      return 0
+    fi
+    warn '下载失败，尝试下一个地址'
+  done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${ASSET_NAME}")
+  return 1
+}
+
+check_zip_paths() {
+  local raw entry
+  while IFS= read -r raw; do
+    entry=${raw//\\//}
+    [[ "$entry" == minecraft-bot/* ]] || die "ZIP 根目录异常：$raw"
+    [[ "$entry" != /* && "$entry" != *'../'* && "$entry" != *'/..'* ]] || die "ZIP 包含路径穿越：$raw"
+  done < <(unzip -Z1 "$WORK_DIR/$ASSET_NAME")
+}
+
+check_required_files() {
+  local file
+  local files=(
+    install-minecraft-bot.sh package.json package-lock.json
+    src/bot.js src/status-cli.js src/config-admin.js
+    deploy/minecraft-bot.service .env.example
+  )
+  for file in "${files[@]}"; do
+    [[ -f "$WORK_DIR/minecraft-bot/$file" ]] || die "ZIP 缺少必需文件：$file"
+  done
+}
+
+ensure_tools
+WORK_DIR=$(mktemp -d)
+chmod 0700 "$WORK_DIR"
+resolve_release
+resolve_checksum_asset
+[[ "$RELEASE_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] || die 'Release SHA-256 无效'
+download_asset || die '下载更新包失败'
+printf '%s  %s\n' "$RELEASE_SHA256" "$WORK_DIR/$ASSET_NAME" | sha256sum -c - || die '更新包 SHA-256 校验失败'
+check_zip_paths
+unzip -q "$WORK_DIR/$ASSET_NAME" -d "$WORK_DIR"
+check_required_files
+chmod +x "$WORK_DIR/minecraft-bot/install-minecraft-bot.sh"
+info '开始应用更新（保留已有服务器配置）'
+"$WORK_DIR/minecraft-bot/install-minecraft-bot.sh"
+info "已更新到 $RELEASE_API_TAG"
+EOF_UPDATE
+chown root:root /usr/local/sbin/mcbot-update
+chmod 0750 /usr/local/sbin/mcbot-update
+
 cat > /usr/local/sbin/mcbot-uninstall <<'EOF_UNINSTALL'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 systemctl disable --now minecraft-bot.service 2>/dev/null || true
-rm -f /etc/systemd/system/minecraft-bot.service /usr/local/bin/mcbot /usr/local/sbin/mcbot-admin /usr/local/sbin/mcbot-config /usr/local/sbin/mcbot-uninstall /opt/minecraft-bot/src/profile-admin.js
+rm -f /etc/systemd/system/minecraft-bot.service /usr/local/bin/mcbot /usr/local/sbin/mcbot-admin /usr/local/sbin/mcbot-config /usr/local/sbin/mcbot-update /usr/local/sbin/mcbot-uninstall /opt/minecraft-bot/src/profile-admin.js
 systemctl daemon-reload
 rm -rf /opt/minecraft-bot /etc/minecraft-bot /var/lib/minecraft-bot
 userdel minecraft-bot 2>/dev/null || true
@@ -708,6 +916,7 @@ cat > /usr/local/bin/mcbot <<EOF_MCBOT
 export MCBOT_STATUS_FILE="\${MCBOT_STATUS_FILE:-$DATA_DIR/status.json}"
 export MCBOT_CONTROL_SOCKET="\${MCBOT_CONTROL_SOCKET:-/run/minecraft-bot/control.sock}"
 export MCBOT_CONFIG_ADMIN="\${MCBOT_CONFIG_ADMIN:-/usr/local/sbin/mcbot-config}"
+export MCBOT_UPDATE_HELPER="\${MCBOT_UPDATE_HELPER:-/usr/local/sbin/mcbot-update}"
 exec "$NODE_EXEC_PATH" "$APP_DIR/src/status-cli.js" "\$@"
 EOF_MCBOT
 chmod 0755 /usr/local/bin/mcbot

@@ -30,6 +30,7 @@ jobs:
           cp .env.example .gitattributes .gitignore install.sh install-minecraft-bot.sh package.json package-lock.json README.md dist/minecraft-bot/
           cp deploy/minecraft-bot.service dist/minecraft-bot/deploy/
           cp src/bot.js src/config-admin.js src/status-cli.js dist/minecraft-bot/src/
+          printf '%s\n' "${GITHUB_REF_NAME}" > dist/minecraft-bot/VERSION
           chmod +x dist/minecraft-bot/install.sh dist/minecraft-bot/install-minecraft-bot.sh
           (cd dist && zip -r -X ../minecraft-bot-debian.zip minecraft-bot)
           sha256sum minecraft-bot-debian.zip > minecraft-bot-debian.zip.sha256

@@ -182,20 +182,23 @@ mcbot start        启动 systemd 服务（非 root 自动调用 sudo）
 mcbot stop         停止 systemd 服务（非 root 自动调用 sudo）
 mcbot restart      重启 systemd 服务（非 root 自动调用 sudo）
 mcbot logs         跟踪服务日志（权限不足时加 sudo）
+mcbot update       检查 GitHub 最新 Release 并原地更新（保留已有配置）
+mcbot version      显示当前安装的机器人版本号
 mcbot help         查看命令帮助
 ```
 
-直接输入 `mcbot` 时的主菜单（顶部显示 2 行紧凑状态头，回车刷新，`0`/`q`/`Ctrl+C` 退出）：
+直接输入 `mcbot` 时的主菜单（顶部显示当前版本号与 2 行紧凑状态头，回车刷新，`0`/`q`/`Ctrl+C` 退出）：
 
 ```text
   1. 进入对话    2. 详细状态    3. 编辑配置
   4. 查看日志    5. 启动/停止服务    6. 重启服务
-  7. 卸载        0. 退出        (回车刷新)
+  7. 检查更新    8. 卸载        0. 退出        (回车刷新)
 ```
 
 - 菜单 1 同时支持普通聊天和 Minecraft 指令：普通文本直接发送，`/` 开头的内容作为 Minecraft 指令发送。
 - 菜单 2 打印完整状态面板（等同 `mcbot once`）；菜单 4 跟踪服务日志（按 `Ctrl+C` 返回主菜单）。
 - 菜单 5 按当前运行状态动态显示「停止服务」或「启动服务」，菜单 6 重启服务；停止使用 systemd 的优雅停止流程，不是强制杀进程。
+- 菜单 7 检查 GitHub 最新 Release 并调用 `/usr/local/sbin/mcbot-update` 校验 SHA-256 后原地更新（保留已有服务器配置并重启服务）。
 - 菜单 3 为按编号点选修改：默认显示 7 个常用连接与登录项，按 `a` 展开/收起高级项，按 `s` 保存并自动重启服务，按 `0`/`q`/`Ctrl+C` 取消并放弃未保存修改。
 
 这是单服务器模式，唯一运行配置文件是 `/etc/minecraft-bot/minecraft-bot.env`。菜单 3 可修改服务器地址、端口、机器人用户名、认证模式、协议版本、服务器名称、插件登录密码，以及高级项中的登录命令、登录延迟、重连、Anti-AFK 和物理模拟（`MC_PHYSICS_ENABLED`）参数。密码输入不会回显，回车保留旧密码，输入 `CLEAR` 清除密码；保存后会自动重启服务立即生效，不需要 `daemon-reload`。旧版本遗留的配置副本不会参与运行；确认不再需要后可由管理员手动清理。

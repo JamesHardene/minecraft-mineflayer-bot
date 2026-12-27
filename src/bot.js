@@ -6,6 +6,8 @@ const path = require('path');
 const mineflayer = require('mineflayer');
 
 const dataDir = process.env.MCBOT_DATA_DIR || '/var/lib/minecraft-bot';
+const latestSupportedVersion = mineflayer.latestSupportedVersion || '26.1';
+const oldestSupportedVersion = mineflayer.oldestSupportedVersion || '1.8.8';
 const statusFile = process.env.MCBOT_STATUS_FILE || path.join(dataDir, 'status.json');
 const controlSocket = process.env.MCBOT_CONTROL_SOCKET || '/run/minecraft-bot/control.sock';
 const controlLineLimit = 8192;
@@ -150,6 +152,24 @@ function extractChatText(node, depth = 0) {
     text += extractChatText(node.extra, depth + 1);
   }
   return text;
+}
+
+function isUnsupportedVersionError(message) {
+  const text = String(message || '');
+  return /unsupported protocol version/i.test(text)
+    || /server version .* is not supported/i.test(text)
+    || /version .* is not supported/i.test(text)
+    || /reading 'minecraftVersion'/i.test(text);
+}
+
+function formatBotError(error) {
+  const raw = redactSensitive(error && error.message ? error.message : String(error || 'unknown error'));
+  if (!isUnsupportedVersionError(raw)) return raw;
+  const supportedRange = `${oldestSupportedVersion} ~ ${latestSupportedVersion}`;
+  if (config.version === false) {
+    return `不支持该服务器协议版本（Mineflayer 当前支持 ${supportedRange}）。请在 mcbot 菜单 3 中将 MC_VERSION 设为 ${latestSupportedVersion}（若为更高版本服务器，需服务端安装 ViaBackwards 等兼容插件）；原始错误：${raw}`;
+  }
+  return `不支持配置的协议版本 ${config.version}（Mineflayer 当前支持 ${supportedRange}）。请在 mcbot 菜单 3 中将 MC_VERSION 改为 ${latestSupportedVersion} 或其他受支持版本；原始错误：${raw}`;
 }
 
 function cleanReason(reason) {
@@ -668,14 +688,18 @@ function attachBotEvents(currentBot) {
       || currentBot._client.ended
       || (currentBot._client.socket && currentBot._client.socket.destroyed)
     );
-    state.lastError = redactSensitive(error && error.message ? error.message : String(error));
+    state.lastError = formatBotError(error);
     if (!isOnline || clientEnded) {
       clearLoginTimer();
       state.status = 'error';
     }
     writeStatus();
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
-    log('error', 'minecraft client error', { error: state.lastError, online: isOnline });
+    log('error', 'minecraft client error', {
+      error: state.lastError,
+      online: isOnline,
+      version: config.version || 'auto'
+    });
     if (clientEnded && !stopping) {
       scheduleReconnect();
     }
@@ -719,6 +743,7 @@ function connect() {
     port: config.port,
     username: config.username,
     auth: config.auth,
+    version: config.version || 'auto',
     attempt: state.reconnectAttempt
   });
 
@@ -736,9 +761,13 @@ function connect() {
     });
   } catch (error) {
     state.status = 'error';
-    state.lastError = redactSensitive(error.message);
+    state.lastError = formatBotError(error);
     writeStatus();
-    log('error', 'could not create minecraft client', { error: error.message });
+    broadcastControlEvent({ event: 'status', status: statusSnapshot() });
+    log('error', 'could not create minecraft client', {
+      error: state.lastError,
+      version: config.version || 'auto'
+    });
     scheduleReconnect();
     return;
   }
@@ -800,17 +829,19 @@ function shutdown(signal) {
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('uncaughtException', (error) => {
-  log('fatal', 'uncaught exception', { error: error.stack || error.message });
+  const friendlyError = formatBotError(error);
+  log('fatal', 'uncaught exception', { error: friendlyError, stack: error && error.stack ? error.stack : undefined });
   state.status = 'error';
-  state.lastError = redactSensitive(error.message);
+  state.lastError = friendlyError;
   writeStatus();
   stopControlServer();
   process.exit(1);
 });
 process.on('unhandledRejection', (error) => {
-  log('fatal', 'unhandled promise rejection', { error: error && error.stack ? error.stack : String(error) });
+  const friendlyError = formatBotError(error);
+  log('fatal', 'unhandled promise rejection', { error: friendlyError, stack: error && error.stack ? error.stack : undefined });
   state.status = 'error';
-  state.lastError = redactSensitive(error && error.message ? error.message : String(error));
+  state.lastError = friendlyError;
   writeStatus();
   stopControlServer();
   process.exit(1);
