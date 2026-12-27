@@ -841,6 +841,8 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_ANTIAFK 'true'
     write_env_value MC_ANTIAFK_INTERVAL_SECONDS '45'
     write_env_value MC_PHYSICS_ENABLED 'false'
+    write_env_value MC_STOP_ON_KICK 'true'
+    write_env_value MC_DEBUG_PACKETS 'true'
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
     write_env_value MCBOT_STATUS_FILE "$DATA_DIR/status.json"
     write_env_value MCBOT_CONTROL_SOCKET '/run/minecraft-bot/control.sock'
@@ -908,6 +910,12 @@ else
   fi
   if ! grep -q '^MC_PHYSICS_ENABLED=' "$CONFIG_FILE"; then
     printf 'MC_PHYSICS_ENABLED="false"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_STOP_ON_KICK=' "$CONFIG_FILE"; then
+    printf 'MC_STOP_ON_KICK="true"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_DEBUG_PACKETS=' "$CONFIG_FILE"; then
+    printf 'MC_DEBUG_PACKETS="true"\n' >> "$CONFIG_FILE"
   fi
 
   info "保留已有配置文件：$CONFIG_FILE"

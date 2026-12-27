@@ -10,7 +10,8 @@ const editableKeys = [
   'MC_HOST', 'MC_PORT', 'MC_USERNAME', 'MC_AUTH', 'MC_VERSION', 'MC_SERVER_NAME',
   'MC_LOGIN_DELAY_SECONDS', 'MC_LOGIN_COMMAND', 'MC_RECONNECT_INITIAL_SECONDS',
   'MC_RECONNECT_MAX_SECONDS', 'MC_RECONNECT_JITTER_SECONDS', 'MC_STATUS_INTERVAL_SECONDS',
-  'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS', 'MC_PHYSICS_ENABLED'
+  'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS', 'MC_PHYSICS_ENABLED',
+  'MC_STOP_ON_KICK', 'MC_DEBUG_PACKETS'
 ];
 const pathKeys = new Set([
   'MCBOT_DATA_DIR', 'MCBOT_STATUS_FILE', 'MCBOT_CONTROL_SOCKET', 'MCBOT_CONTROL_MAX_TEXT',
@@ -69,6 +70,8 @@ function validate(values) {
   values.MC_ANTIAFK_INTERVAL_SECONDS = integer('MC_ANTIAFK_INTERVAL_SECONDS', values.MC_ANTIAFK_INTERVAL_SECONDS || '45', 10, 3600);
   values.MC_ANTIAFK = boolean('MC_ANTIAFK', values.MC_ANTIAFK === undefined ? 'true' : values.MC_ANTIAFK);
   values.MC_PHYSICS_ENABLED = boolean('MC_PHYSICS_ENABLED', values.MC_PHYSICS_ENABLED === undefined ? 'false' : values.MC_PHYSICS_ENABLED);
+  values.MC_STOP_ON_KICK = boolean('MC_STOP_ON_KICK', values.MC_STOP_ON_KICK === undefined ? 'true' : values.MC_STOP_ON_KICK);
+  values.MC_DEBUG_PACKETS = boolean('MC_DEBUG_PACKETS', values.MC_DEBUG_PACKETS === undefined ? 'true' : values.MC_DEBUG_PACKETS);
   const command = String(values.MC_LOGIN_COMMAND || '/l').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(command)) fail('MC_LOGIN_COMMAND must be a short slash command');
   values.MC_LOGIN_COMMAND = command;

@@ -221,7 +221,8 @@ const config = {
   antiAfk: booleanEnv('MC_ANTIAFK', true),
   antiAfkIntervalMs: secondsEnv('MC_ANTIAFK_INTERVAL_SECONDS', 45, 10, 3600),
   physicsEnabled: booleanEnv('MC_PHYSICS_ENABLED', false),
-  debugPackets: booleanEnv('MC_DEBUG_PACKETS', false),
+  stopOnKick: booleanEnv('MC_STOP_ON_KICK', true),
+  debugPackets: booleanEnv('MC_DEBUG_PACKETS', true),
   profilesFolder: process.env.MC_PROFILES_FOLDER || path.join(dataDir, 'auth'),
   controlMaxText: integerEnv('MCBOT_CONTROL_MAX_TEXT', 256, 32, 4096),
   loginPassword: validateLoginPassword(configuredPassword),
@@ -290,6 +291,7 @@ function scheduleAntiAfk(currentBot, delayMs = config.antiAfkIntervalMs) {
 let controlServer = null;
 const controlClients = new Set();
 let stopping = false;
+let haltedOnKick = false;
 let statusWriteWarningShown = false;
 
 function log(level, message, details = {}) {
@@ -391,7 +393,7 @@ function reconnectDelayMs(attempt) {
 }
 
 function scheduleReconnect() {
-  if (stopping || reconnectTimer) return;
+  if (stopping || reconnectTimer || haltedOnKick) return;
 
   const delay = reconnectDelayMs(Math.max(state.reconnectAttempt, 1));
   state.status = 'reconnecting';
@@ -628,15 +630,15 @@ function summarizePacketParams(params, depth = 0) {
     return `<Buffer ${params.length} bytes>`;
   }
   if (typeof params === 'bigint') return params.toString();
-  if (typeof params === 'string') return redactSensitive(params.slice(0, 120));
+  if (typeof params === 'string') return redactSensitive(params.slice(0, 200));
   if (typeof params === 'number' || typeof params === 'boolean') return params;
-  if (depth >= 2) return Array.isArray(params) ? `[Array(${params.length})]` : '[Object]';
+  if (depth >= 3) return Array.isArray(params) ? `[Array(${params.length})]` : '[Object]';
   if (Array.isArray(params)) {
-    return params.slice(0, 8).map((item) => summarizePacketParams(item, depth + 1));
+    return params.slice(0, 12).map((item) => summarizePacketParams(item, depth + 1));
   }
   if (typeof params === 'object') {
     const out = {};
-    for (const [key, value] of Object.entries(params).slice(0, 12)) {
+    for (const [key, value] of Object.entries(params).slice(0, 20)) {
       out[key] = summarizePacketParams(value, depth + 1);
     }
     return out;
@@ -645,11 +647,26 @@ function summarizePacketParams(params, depth = 0) {
 }
 
 const MOVEMENT_PACKETS = new Set(['position', 'look', 'position_look', 'flying']);
+const DEBUG_INBOUND_PACKETS = new Set([
+  'login',
+  'respawn',
+  'position',
+  'player_rotation',
+  'ping',
+  'keep_alive',
+  'start_configuration',
+  'finish_configuration',
+  'game_state_change',
+  'update_health',
+  'abilities',
+  'kick_disconnect',
+  'disconnect'
+]);
 
 function attachClientPacketHooks(currentBot) {
-  const sentPackets = [];
+  const recentPackets = [];
   if (!currentBot || !currentBot._client || typeof currentBot._client.write !== 'function') {
-    return sentPackets;
+    return recentPackets;
   }
   const client = currentBot._client;
   const originalWrite = client.write.bind(client);
@@ -657,6 +674,21 @@ function attachClientPacketHooks(currentBot) {
   let movementSentInTick = false;
   let teleportAnsweredInTick = false;
   let microtaskScheduled = false;
+
+  const recordPacket = (dir, name, params, extra = null) => {
+    if (!config.debugPackets) return;
+    const entry = {
+      time: new Date().toISOString(),
+      dir,
+      state: client.state || null,
+      name,
+      params: summarizePacketParams(params)
+    };
+    if (extra) Object.assign(entry, extra);
+    recentPackets.push(entry);
+    if (recentPackets.length > 30) recentPackets.shift();
+    log('info', extra && extra.dropped ? 'packet dropped' : 'packet', entry);
+  };
 
   const resetTickFlags = () => {
     awaitingTeleportPositionLook = false;
@@ -667,6 +699,15 @@ function attachClientPacketHooks(currentBot) {
   client.on('state', (nextState) => {
     if (nextState !== 'play') resetTickFlags();
   });
+
+  if (config.debugPackets) {
+    client.on('packet', (data, meta) => {
+      const name = meta && meta.name;
+      if (name && DEBUG_INBOUND_PACKETS.has(name)) {
+        recordPacket('S->C', name, data);
+      }
+    });
+  }
 
   client.write = (name, params) => {
     const isPlay = client.state === 'play';
@@ -694,14 +735,7 @@ function attachClientPacketHooks(currentBot) {
             });
           }
         } else if ((sendsTickEnd && movementSentInTick) || (!sendsTickEnd && teleportAnsweredInTick)) {
-          if (config.debugPackets) {
-            log('debug', 'packet dropped (duplicate movement in same tick)', {
-              time: new Date().toISOString(),
-              state: client.state || null,
-              name,
-              params: summarizePacketParams(params)
-            });
-          }
+          recordPacket('C->S', name, params, { dropped: 'duplicate_movement_in_tick' });
           return;
         } else if (sendsTickEnd) {
           movementSentInTick = true;
@@ -711,24 +745,15 @@ function attachClientPacketHooks(currentBot) {
       resetTickFlags();
     }
 
-    if (config.debugPackets) {
-      const entry = {
-        time: new Date().toISOString(),
-        state: client.state || null,
-        name,
-        params: summarizePacketParams(params)
-      };
-      sentPackets.push(entry);
-      if (sentPackets.length > 10) sentPackets.shift();
-      log('debug', 'packet sent', entry);
-    }
+    recordPacket('C->S', name, params);
     return originalWrite(name, params);
   };
-  return sentPackets;
+  return recentPackets;
 }
 
 function attachBotEvents(currentBot) {
-  const recentSentPackets = attachClientPacketHooks(currentBot);
+  const recentPackets = attachClientPacketHooks(currentBot);
+  let kickedThisSession = false;
   currentBot.on('login', () => {
     if (bot !== currentBot) return;
     state.botUsername = currentBot.username || config.username;
@@ -778,14 +803,26 @@ function attachBotEvents(currentBot) {
 
   currentBot.on('kicked', (reason) => {
     if (bot !== currentBot) return;
+    kickedThisSession = true;
     clearLoginTimer();
     clearAntiAfkTimer();
+    if (config.stopOnKick) {
+      haltedOnKick = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      state.nextReconnectAt = null;
+    }
     state.status = 'kicked';
     state.kickedReason = cleanReason(reason);
     writeStatus();
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
-    const kickDetails = { reason: state.kickedReason };
-    if (config.debugPackets) kickDetails.lastSentPackets = recentSentPackets.slice(-10);
+    const kickDetails = {
+      reason: state.kickedReason,
+      stopOnKick: config.stopOnKick
+    };
+    if (config.debugPackets) kickDetails.lastPackets = recentPackets.slice(-30);
     log('warn', 'minecraft server kicked the bot', kickDetails);
   });
 
@@ -826,16 +863,25 @@ function attachBotEvents(currentBot) {
     state.visiblePlayers = [];
     state.world = null;
     state.position = null;
-    if (!stopping) {
-      state.status = 'offline';
-    } else {
+    const stopAfterKick = Boolean(kickedThisSession && config.stopOnKick && !stopping);
+    if (stopping) {
       state.status = 'stopped';
+    } else if (stopAfterKick) {
+      haltedOnKick = true;
+      state.status = 'kicked';
+      state.nextReconnectAt = null;
+    } else {
+      state.status = 'offline';
     }
     writeStatus();
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
-    const endDetails = { reason: cleanReason(reason) };
-    if (config.debugPackets) endDetails.lastSentPackets = recentSentPackets.slice(-10);
+    const endDetails = { reason: cleanReason(reason), stopOnKick: stopAfterKick };
+    if (config.debugPackets) endDetails.lastPackets = recentPackets.slice(-30);
     log('info', 'minecraft connection ended', endDetails);
+    if (stopAfterKick) {
+      log('warn', 'auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect');
+      return;
+    }
     scheduleReconnect();
   });
 }
