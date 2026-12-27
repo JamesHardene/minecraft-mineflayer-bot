@@ -221,6 +221,7 @@ const config = {
   antiAfk: booleanEnv('MC_ANTIAFK', true),
   antiAfkIntervalMs: secondsEnv('MC_ANTIAFK_INTERVAL_SECONDS', 45, 10, 3600),
   physicsEnabled: booleanEnv('MC_PHYSICS_ENABLED', false),
+  autoReconnect: booleanEnv('MC_AUTO_RECONNECT', false),
   stopOnKick: booleanEnv('MC_STOP_ON_KICK', true),
   debugPackets: booleanEnv('MC_DEBUG_PACKETS', true),
   profilesFolder: process.env.MC_PROFILES_FOLDER || path.join(dataDir, 'auth'),
@@ -393,7 +394,7 @@ function reconnectDelayMs(attempt) {
 }
 
 function scheduleReconnect() {
-  if (stopping || reconnectTimer || haltedOnKick) return;
+  if (stopping || reconnectTimer || haltedOnKick || !config.autoReconnect) return;
 
   const delay = reconnectDelayMs(Math.max(state.reconnectAttempt, 1));
   state.status = 'reconnecting';
@@ -677,6 +678,7 @@ function attachClientPacketHooks(currentBot) {
 
   const recordPacket = (dir, name, params, extra = null) => {
     if (!config.debugPackets) return;
+    if (name === 'tick_end' && !(extra && extra.dropped)) return;
     const entry = {
       time: new Date().toISOString(),
       dir,
@@ -686,7 +688,7 @@ function attachClientPacketHooks(currentBot) {
     };
     if (extra) Object.assign(entry, extra);
     recentPackets.push(entry);
-    if (recentPackets.length > 30) recentPackets.shift();
+    if (recentPackets.length > 60) recentPackets.shift();
     log('info', extra && extra.dropped ? 'packet dropped' : 'packet', entry);
   };
 
@@ -822,7 +824,7 @@ function attachBotEvents(currentBot) {
       reason: state.kickedReason,
       stopOnKick: config.stopOnKick
     };
-    if (config.debugPackets) kickDetails.lastPackets = recentPackets.slice(-30);
+    if (config.debugPackets) kickDetails.lastPackets = recentPackets.slice(-60);
     log('warn', 'minecraft server kicked the bot', kickDetails);
   });
 
@@ -875,11 +877,19 @@ function attachBotEvents(currentBot) {
     }
     writeStatus();
     broadcastControlEvent({ event: 'status', status: statusSnapshot() });
-    const endDetails = { reason: cleanReason(reason), stopOnKick: stopAfterKick };
-    if (config.debugPackets) endDetails.lastPackets = recentPackets.slice(-30);
+    const endDetails = {
+      reason: cleanReason(reason),
+      stopOnKick: stopAfterKick,
+      autoReconnect: config.autoReconnect
+    };
+    if (config.debugPackets) endDetails.lastPackets = recentPackets.slice(-60);
     log('info', 'minecraft connection ended', endDetails);
     if (stopAfterKick) {
       log('warn', 'auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect');
+      return;
+    }
+    if (!config.autoReconnect && !stopping) {
+      log('warn', 'auto-reconnect disabled (MC_AUTO_RECONNECT=false); restart service to reconnect');
       return;
     }
     scheduleReconnect();

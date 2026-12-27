@@ -531,6 +531,7 @@ const ADVANCED_CONFIG_FIELDS = [
   { key: 'MC_ANTIAFK', label: 'Anti-AFK (true/false)', fallback: 'true' },
   { key: 'MC_ANTIAFK_INTERVAL_SECONDS', label: 'Anti-AFK 间隔 (秒)', fallback: '45' },
   { key: 'MC_PHYSICS_ENABLED', label: '物理模拟 (反作弊服建议 false)', fallback: 'false' },
+  { key: 'MC_AUTO_RECONNECT', label: '断线自动重连 (true/false)', fallback: 'false' },
   { key: 'MC_STOP_ON_KICK', label: '被踢后停止重试 (true/false)', fallback: 'true' },
   { key: 'MC_DEBUG_PACKETS', label: '日志输出数据包内容 (true/false)', fallback: 'true' }
 ];

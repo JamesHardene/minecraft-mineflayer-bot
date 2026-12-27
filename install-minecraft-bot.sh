@@ -841,6 +841,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_ANTIAFK 'true'
     write_env_value MC_ANTIAFK_INTERVAL_SECONDS '45'
     write_env_value MC_PHYSICS_ENABLED 'false'
+    write_env_value MC_AUTO_RECONNECT 'false'
     write_env_value MC_STOP_ON_KICK 'true'
     write_env_value MC_DEBUG_PACKETS 'true'
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
@@ -910,6 +911,9 @@ else
   fi
   if ! grep -q '^MC_PHYSICS_ENABLED=' "$CONFIG_FILE"; then
     printf 'MC_PHYSICS_ENABLED="false"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AUTO_RECONNECT=' "$CONFIG_FILE"; then
+    printf 'MC_AUTO_RECONNECT="false"\n' >> "$CONFIG_FILE"
   fi
   if ! grep -q '^MC_STOP_ON_KICK=' "$CONFIG_FILE"; then
     printf 'MC_STOP_ON_KICK="true"\n' >> "$CONFIG_FILE"
