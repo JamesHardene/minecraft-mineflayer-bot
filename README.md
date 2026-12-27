@@ -1,6 +1,6 @@
 # Debian Mineflayer 挂机机器人
 
-这是一个由 `systemd` 管理的 Mineflayer Minecraft 机器人。机器人进程不依赖 SSH 会话，SSH 断开后仍会继续运行；启用服务后，Debian 开机也会自动启动。状态查看使用纯终端命令 `mcbot`，不需要桌面或浏览器。当前部署基线为 Mineflayer `4.39.0` 和 Node.js 24 LTS（最低 Node.js 22）；默认协议版本 `MC_VERSION=26.1`（设为 `auto` 时由 Mineflayer 自动探测协议版本）。
+这是一个由 `systemd` 管理的 Mineflayer Minecraft 机器人。机器人进程不依赖 SSH 会话，SSH 断开后仍会继续运行；启用服务后，Debian 开机也会自动启动。状态查看使用纯终端命令 `mcbot`，不需要桌面或浏览器。当前部署基线为 Mineflayer `4.39.1` 和 Node.js 24 LTS（最低 Node.js 22）；默认协议版本 `MC_VERSION=26.1`（设为 `auto` 时由 Mineflayer 自动探测协议版本）。
 
 ## 一键引导安装
 
@@ -390,7 +390,7 @@ sudo groupdel minecraft-bot 2>/dev/null || true
 建议使用 Debian 11/12 或兼容的 Debian 派生系统，具备：
 
 - systemd、apt、curl 和可用的 HTTPS 出站网络。
-- Node.js 22 或更高版本，推荐 Node.js 24 LTS。脚本会在 Node.js 缺失、版本低于 24 LTS 或 npm 缺失时配置 NodeSource 的签名软件源并安装 Node.js 24 LTS；不会使用 Node.js 20 安装 Mineflayer 4.39.0。
-- Mineflayer 当前固定为 `4.39.0`，其运行要求为 Node.js `>=22`。部署包包含 `package-lock.json`，安装器会在 npm 安装后验证实际加载版本和依赖树。
+- Node.js 22 或更高版本，推荐 Node.js 24 LTS。脚本会在 Node.js 缺失、版本低于 24 LTS 或 npm 缺失时配置 NodeSource 的签名软件源并安装 Node.js 24 LTS；不会使用 Node.js 20 安装 Mineflayer 4.39.1。
+- Mineflayer 当前固定为 `4.39.1`，其运行要求为 Node.js `>=22`。部署包包含 `package-lock.json`，安装器会在 npm 安装后验证实际加载版本和依赖树。
 - 默认协议版本为 `MC_VERSION=26.1`；可通过 `--version` 或 `MC_VERSION` 指定其他受支持版本，或设为 `auto` 启用自动探测。
 - 能够从选择的 npm registry 下载 Mineflayer 及其依赖。

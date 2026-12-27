@@ -712,8 +712,8 @@ fi
 MINEFLAYER_VERSION=$(
   cd "$APP_DIR" && "$NODE_EXEC_PATH" -p "require('mineflayer/package.json').version" 2>/dev/null || true
 )
-[[ "$MINEFLAYER_VERSION" == '4.39.0' ]] ||
-  die "Mineflayer 版本验证失败：期望 4.39.0，实际为 ${MINEFLAYER_VERSION:-未安装}"
+[[ "$MINEFLAYER_VERSION" == '4.39.1' ]] ||
+  die "Mineflayer 版本验证失败：期望 4.39.1，实际为 ${MINEFLAYER_VERSION:-未安装}"
 
 if ! (cd "$APP_DIR" && "$NODE_EXEC_PATH" -e "require.resolve('mineflayer')"); then
   die 'npm 安装命令返回成功，但仍无法加载 mineflayer；请检查 node_modules、npm registry 和磁盘空间后重试'
