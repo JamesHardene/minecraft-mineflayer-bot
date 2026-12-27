@@ -157,8 +157,10 @@ resolve_release() {
     validate_single_line 'MCBOT_RELEASE_TAG' "$RELEASE_TAG"
     [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die 'MCBOT_RELEASE_TAG 格式无效'
     RELEASE_API_TAG=$RELEASE_TAG
+    info "目标 Release：$RELEASE_API_TAG"
     return
   fi
+  info '正在查询最新 Release 版本...'
   json=$(github_api_get "repos/${REPO}/releases/latest" || true)
   if [[ -n "$json" ]]; then
     tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
@@ -196,13 +198,16 @@ resolve_md5_asset() {
   if [[ -n "$RELEASE_MD5" ]]; then
     RELEASE_MD5=${RELEASE_MD5,,}
     [[ "$RELEASE_MD5" =~ ^[0-9a-f]{32}$ ]] || die 'MCBOT_RELEASE_MD5 格式无效'
+    info "使用指定的 MD5：${RELEASE_MD5}"
     return 0
   fi
+  info "正在获取 ${RELEASE_API_TAG} 的 MD5 校验和..."
   for name in "${ASSET_NAME}.md5" 'MD5SUMS'; do
     candidate="https://github.com/${REPO}/releases/download/${RELEASE_API_TAG}/${name}"
     if valid_https_url "$candidate"; then
       seen["$candidate"]=1
-      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 8 --max-time 15 "$candidate" 2>/dev/null || true)
+      info "尝试直连 GitHub 获取 MD5（${name}）..."
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 0 --connect-timeout 4 --max-time 8 "$candidate" 2>/dev/null || true)
       if [[ -n "$raw" ]]; then
         parsed=$(extract_md5 "$raw")
         if [[ "$parsed" =~ ^[0-9a-f]{32}$ ]]; then
@@ -211,12 +216,14 @@ resolve_md5_asset() {
           return 0
         fi
       fi
+      warn 'GitHub 直连获取 MD5 超时或失败，正在回退到镜像通道...'
     fi
     while IFS= read -r candidate; do
       [[ -z "${seen[$candidate]:-}" ]] || continue
       seen["$candidate"]=1
       valid_https_url "$candidate" || continue
-      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 20 "$candidate" 2>/dev/null || true)
+      info "尝试从镜像获取 MD5：${candidate}"
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 1 --connect-timeout 6 --max-time 15 "$candidate" 2>/dev/null || true)
       [[ -n "$raw" ]] || continue
       parsed=$(extract_md5 "$raw")
       if [[ "$parsed" =~ ^[0-9a-f]{32}$ ]]; then
@@ -241,6 +248,7 @@ resolve_checksum_asset() {
   local json name candidate raw digest parsed
   local checksum_names=()
   [[ -n "$RELEASE_SHA256" ]] && return 0
+  info "正在获取 ${RELEASE_API_TAG} 的 SHA-256 校验和..."
   json=$(github_api_get "repos/${REPO}/releases/tags/${RELEASE_API_TAG}" || true)
   if [[ -n "$json" ]]; then
     digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
@@ -252,6 +260,7 @@ resolve_checksum_asset() {
     ')
     if [[ "$digest" =~ ^[0-9A-Fa-f]{64}$ ]]; then
       RELEASE_SHA256=$digest
+      info "已获取 Release SHA-256：${RELEASE_SHA256}"
       return 0
     fi
     name=$(printf '%s' "$json" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(minecraft-bot-debian\.zip\.sha256\|SHA256SUMS\)".*/\1/p' | head -n 1)
@@ -267,11 +276,13 @@ resolve_checksum_asset() {
   for name in "${checksum_names[@]}"; do
     while IFS= read -r candidate; do
       valid_https_url "$candidate" || continue
-      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 "$candidate" 2>/dev/null || true)
+      info "尝试获取 SHA-256 文件：${candidate}"
+      raw=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 1 --connect-timeout 6 --max-time 15 "$candidate" 2>/dev/null || true)
       [[ -n "$raw" ]] || continue
       parsed=$(extract_sha256 "$raw")
       if [[ "$parsed" =~ ^[0-9A-Fa-f]{64}$ ]]; then
         RELEASE_SHA256=$parsed
+        info "已获取 Release SHA-256：${RELEASE_SHA256}"
         return 0
       fi
     done < <(github_release_urls "releases/download/${RELEASE_API_TAG}/${name}")

@@ -1,6 +1,6 @@
 {
   "name": "minecraft-mineflayer-bot",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "private": true,
   "description": "A systemd-managed Mineflayer idle bot for Debian.",
   "main": "src/bot.js",
