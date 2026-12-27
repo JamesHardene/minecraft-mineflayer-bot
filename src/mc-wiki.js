@@ -2,7 +2,7 @@
 
 const MC_WIKI_MODES = ['auto', 'always', 'prefix', 'off'];
 const MC_WIKI_MODE_LABELS = {
-  auto: '自动（识别到 MC 问题或 wiki 关键词时查询）',
+  auto: '自动（优先模型 Tool Calling 查 Wiki，不支持时回退前置检索）',
   always: '总是查询（每条私信均尝试检索 Wiki）',
   prefix: '仅前缀触发（私信以 wiki 开头，如 wiki 信标）',
   off: '关闭'
@@ -14,8 +14,41 @@ const WIKI_CACHE_TTL_MS = 10 * 60 * 1000;
 const WIKI_CACHE_MAX_SIZE = 100;
 const wikiCache = new Map();
 
+const MC_SLANG_ALIASES = [
+  ['小黑', '末影人'],
+  ['小白', '骷髅'],
+  ['苦力怕', '爬行者'],
+  ['jj怪', '爬行者'],
+  ['半砖', '台阶'],
+  ['僵尸猪人', '僵尸猪灵'],
+  ['猪人', '猪灵'],
+  ['地狱门', '下界传送门'],
+  ['地狱岩', '下界岩'],
+  ['地狱疣', '下界疣'],
+  ['地狱', '下界'],
+  ['附魔台', '附魔台'],
+  ['刷怪笼', '刷怪笼'],
+  ['铁巨人', '铁傀儡'],
+  ['瞬移', '传送']
+];
+
 const CASUAL_ONLY_RE = /^(?:你好|您好|嗨|哈喽|早安?|晚安|午安|在吗|在不在|谢谢|感谢|好的|好呀|嗯+|哦+|哈哈+|嘿嘿|ok|hi|hello|hey|thanks|thx|gg|666)[!！?？。.~～\s]*$/i;
-const MC_AUTO_TRIGGER_RE = /(?:wiki|minecraft|mc\b|怎么(?:合成|做|获得|获取|用|打|找|刷|去|激活|繁殖|驯服|修复|附魔|酿造)|如何(?:合成|获得|获取|制作|使用|激活)|合成(?:表|配方)?|配方|掉落|附魔|魔咒|药水|红石|指令|命令|生物|方块|物品|矿石?|村民|交易|遗迹|神殿|要塞|群系|下界|地狱|末地|信标|鞘翅|三叉戟|重锤|试炼|宝库|锻造|模板|刷怪|农场|伤害|血量|耐久|机制|版本|是什么|有什么用|作用|在哪|哪里|多少|java版?|基岩版?|1\.\d{1,2}|26\.\d)/i;
+const MC_AUTO_TRIGGER_RE = /(?:wiki|minecraft|mc\b|怎么(?:合成|做|获得|获取|用|打|找|刷|去|激活|繁殖|驯服|修复|附魔|酿造|防|避免)|如何(?:合成|获得|获取|制作|使用|激活|防|避免)|合成(?:表|配方)?|配方|掉落|附魔|魔咒|药水|红石|指令|命令|生物|方块|物品|矿石?|村民|交易|遗迹|神殿|要塞|群系|下界|地狱|末地|信标|鞘翅|三叉戟|重锤|试炼|宝库|锻造|模板|刷怪|农场|伤害|血量|耐久|机制|版本|树叶|地毯|半砖|台阶|含水|小黑|小白|末影|爬行者|苦力怕|骷髅|僵尸|猪灵|傀儡|瞬移|传送|活塞|漏斗|侦测器|比较器|中继器|岩浆|熔岩|光照|亮度|区块|生成|刷新|可以吗|行不行|能不能|有用吗|会吗|避免|挡住|是什么|有什么用|作用|在哪|哪里|多少|java版?|基岩版?|1\.\d{1,2}|26\.\d)/i;
+
+const MC_WIKI_TOOL_DEF = {
+  name: 'search_minecraft_wiki',
+  description: '检索中文 Minecraft Wiki (zh.minecraft.wiki) 获取准确的 Minecraft 游戏机制、方块、物品、生物、合成、版本改动等资料。遇到 MC 机制或俗称（如小黑=末影人、半砖=台阶、小白=骷髅）时，请转为官方中文词条名调用此工具核实后再回答。',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: {
+        type: 'string',
+        description: '要搜索的中文 Minecraft Wiki 关键词或官方词条名，例如 "末影人"、"地毯"、"台阶"、"含水"、"信标"'
+      }
+    },
+    required: ['query']
+  }
+};
 
 function normalizeWikiBaseUrl(rawUrl) {
   let url = String(rawUrl || DEFAULT_WIKI_BASE_URL).trim();
@@ -24,18 +57,28 @@ function normalizeWikiBaseUrl(rawUrl) {
   return url.replace(/\/+$/, '').replace(/\/api\.php$/i, '');
 }
 
+function applyMcAliases(text) {
+  let out = String(text || '');
+  for (const [slang, official] of MC_SLANG_ALIASES) {
+    if (slang === official) continue;
+    const re = new RegExp(slang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    out = out.replace(re, official);
+  }
+  return out;
+}
+
 function cleanSearchQuery(raw) {
   const original = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim();
   if (!original) return '';
-  let cleaned = original
+  let cleaned = applyMcAliases(original)
     .replace(/^(?:请问|问一下|帮我查(?:一下|查)?|查(?:一下|查)?|我想知道|想知道|告诉我)\s*/g, '')
     .replace(/\b(?:minecraft|mc)\b/gi, ' ')
-    .replace(/(?:怎么合成|如何合成|的?合成表|的?合成配方|怎么做|怎么获得|如何获得|怎么获取|如何获取|怎么制作|怎么用|怎么使用|怎么打|怎么找|怎么刷|怎么激活|是什么|有什么用|有什么作用|在哪里|在哪|哪里有|多少钱|好不好用)/g, ' ')
+    .replace(/(?:怎么合成|如何合成|的?合成表|的?合成配方|怎么做|怎么获得|如何获得|怎么获取|如何获取|怎么制作|怎么用|怎么使用|怎么打|怎么找|怎么刷|怎么激活|怎么避免|能不能避免|能避免|可以吗|行不行|能不能|有用吗|是什么|有什么用|有什么作用|在哪里|在哪|哪里有|多少钱|好不好用|上面吗|铺一层)/g, ' ')
     .replace(/[？?！!。，,、；;：:"'“”‘’()（）\[\]【】]/g, ' ')
     .replace(/(?:啊|呢|吗|呀|吧|嘛|的)+$/g, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  if (!cleaned || cleaned.length < 1) cleaned = original;
+  if (!cleaned || cleaned.length < 1) cleaned = applyMcAliases(original);
   return cleaned.slice(0, 64);
 }
 
@@ -88,7 +131,6 @@ function cleanWikiExtract(rawExtract, maxChars = 900) {
     }
     filtered.push(line);
   }
-  // Drop section headers that have no content before the next header or end
   const compact = [];
   for (let i = 0; i < filtered.length; i += 1) {
     const cur = filtered[i];
@@ -282,8 +324,10 @@ async function searchMinecraftWiki(rawQuery, options = {}) {
 module.exports = {
   MC_WIKI_MODES,
   MC_WIKI_MODE_LABELS,
+  MC_WIKI_TOOL_DEF,
   DEFAULT_WIKI_BASE_URL,
   normalizeWikiBaseUrl,
+  applyMcAliases,
   cleanSearchQuery,
   extractWikiQuery,
   searchMinecraftWiki

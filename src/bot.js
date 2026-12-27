@@ -13,6 +13,7 @@ const {
 } = require('./ai-client');
 const {
   MC_WIKI_MODES,
+  MC_WIKI_TOOL_DEF,
   DEFAULT_WIKI_BASE_URL,
   normalizeWikiBaseUrl,
   extractWikiQuery,
@@ -327,7 +328,7 @@ const config = {
     2000
   ),
   aiReplyCommand: validateSlashCommand('MC_AI_REPLY_COMMAND', process.env.MC_AI_REPLY_COMMAND || '/m', '/m'),
-  aiTimeoutMs: secondsEnv('MC_AI_TIMEOUT_SECONDS', 20, 3, 120),
+  aiTimeoutMs: secondsEnv('MC_AI_TIMEOUT_SECONDS', 45, 3, 180),
   aiCooldownMs: secondsEnv('MC_AI_COOLDOWN_SECONDS', 5, 0, 300),
   aiMaxRpm: integerEnv('MC_AI_MAX_RPM', 20, 0, 600),
   aiMaxRph: integerEnv('MC_AI_MAX_RPH', 200, 0, 10000),
@@ -680,53 +681,125 @@ async function requestAiReply(sender, content) {
     ? record.messages.slice(-(config.aiMaxHistory * 2))
     : [];
 
-  let effectiveSystemPrompt = config.aiSystemPrompt;
-  let wikiTitles = [];
-  const wikiIntent = extractWikiQuery(content, config.aiWikiMode);
-  if (wikiIntent) {
-    try {
-      const wikiRes = await searchMinecraftWiki(wikiIntent.query, {
-        baseUrl: config.aiWikiBaseUrl,
-        timeoutMs: config.aiWikiTimeoutMs
-      });
-      if (wikiRes && wikiRes.contextText) {
-        wikiTitles = wikiRes.pages.map((p) => p.title);
-        effectiveSystemPrompt = `${config.aiSystemPrompt}\n\n以下是从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料，请优先以这些准确信息回答玩家问题，但保持简短自然、不使用 Markdown：\n${wikiRes.contextText}`;
-        log('info', 'ai wiki context attached', {
-          sender,
-          query: wikiRes.query,
-          reason: wikiIntent.reason,
-          titles: wikiTitles,
-          cached: wikiRes.cached
-        });
-      }
-    } catch (error) {
-      log('warn', 'ai wiki lookup failed', {
-        sender,
-        query: wikiIntent.query,
-        error: error && error.message ? error.message : String(error)
-      });
-    }
-  }
-
   const messages = [
     ...history,
     { role: 'user', content: `[${sender}] ${content}` }
   ];
 
-  const res = await sendAiRequest({
-    apiUrl: config.aiApiUrl,
-    apiKey: config.aiApiKey,
-    protocol: config.aiProtocol,
-    model: config.aiModel,
-    systemPrompt: effectiveSystemPrompt,
-    messages,
-    reasoningEffort: config.aiReasoningEffort,
-    serviceTier: config.aiServiceTier,
-    maxTokens: 260,
-    timeoutMs: config.aiTimeoutMs,
-    stream: false
-  });
+  const wikiTitles = [];
+  let wikiMethod = 'none';
+
+  const runPreSearchFallback = async (modeForPreSearch) => {
+    let promptWithWiki = config.aiSystemPrompt;
+    const wikiIntent = extractWikiQuery(content, modeForPreSearch);
+    if (wikiIntent) {
+      try {
+        const wikiRes = await searchMinecraftWiki(wikiIntent.query, {
+          baseUrl: config.aiWikiBaseUrl,
+          timeoutMs: config.aiWikiTimeoutMs
+        });
+        if (wikiRes && wikiRes.contextText) {
+          wikiMethod = 'pre_search';
+          for (const p of wikiRes.pages) {
+            if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
+          }
+          promptWithWiki = `${config.aiSystemPrompt}\n\n以下是从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料，请优先以这些准确信息回答玩家问题，但保持简短自然、不使用 Markdown：\n${wikiRes.contextText}`;
+          log('info', 'ai wiki context attached', {
+            sender,
+            query: wikiRes.query,
+            reason: wikiIntent.reason,
+            titles: wikiTitles,
+            cached: wikiRes.cached
+          });
+        }
+      } catch (error) {
+        log('warn', 'ai wiki lookup failed', {
+          sender,
+          query: wikiIntent.query,
+          error: error && error.message ? error.message : String(error)
+        });
+      }
+    }
+    return sendAiRequest({
+      apiUrl: config.aiApiUrl,
+      apiKey: config.aiApiKey,
+      protocol: config.aiProtocol,
+      model: config.aiModel,
+      systemPrompt: promptWithWiki,
+      messages,
+      reasoningEffort: config.aiReasoningEffort,
+      serviceTier: config.aiServiceTier,
+      maxTokens: 260,
+      timeoutMs: config.aiTimeoutMs,
+      stream: false
+    });
+  };
+
+  let res;
+  if (config.aiWikiMode === 'auto') {
+    const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，请优先调用该工具核实后再简短自然作答，不要使用 Markdown。普通闲聊无需调用。`;
+    try {
+      res = await sendAiRequest({
+        apiUrl: config.aiApiUrl,
+        apiKey: config.aiApiKey,
+        protocol: config.aiProtocol,
+        model: config.aiModel,
+        systemPrompt: toolSystemPrompt,
+        messages,
+        tools: [MC_WIKI_TOOL_DEF],
+        maxToolRounds: 2,
+        onToolCall: async (toolName, args) => {
+          if (toolName !== 'search_minecraft_wiki') return '未知工具';
+          const q = String((args && args.query) || '').trim();
+          if (!q) return '查询关键词为空';
+          try {
+            const wikiRes = await searchMinecraftWiki(q, {
+              baseUrl: config.aiWikiBaseUrl,
+              timeoutMs: config.aiWikiTimeoutMs
+            });
+            wikiMethod = 'tool_calling';
+            if (wikiRes && Array.isArray(wikiRes.pages)) {
+              for (const p of wikiRes.pages) {
+                if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
+              }
+            }
+            log('info', 'ai wiki tool called', {
+              sender,
+              query: q,
+              titles: wikiRes && wikiRes.pages ? wikiRes.pages.map((p) => p.title) : [],
+              cached: Boolean(wikiRes && wikiRes.cached)
+            });
+            return (wikiRes && wikiRes.contextText) || `未在中文 Minecraft Wiki 找到与 "${q}" 直接相关的词条。`;
+          } catch (err) {
+            log('warn', 'ai wiki tool lookup failed', {
+              sender,
+              query: q,
+              error: err && err.message ? err.message : String(err)
+            });
+            return `Wiki 查询失败：${err && err.message ? err.message : String(err)}`;
+          }
+        },
+        reasoningEffort: config.aiReasoningEffort,
+        serviceTier: config.aiServiceTier,
+        maxTokens: 260,
+        timeoutMs: config.aiTimeoutMs,
+        stream: false
+      });
+    } catch (error) {
+      if (error && error.toolsUnsupported) {
+        log('warn', 'ai tool calling unsupported, falling back to pre-search wiki', {
+          sender,
+          protocol: error.protocol || config.aiProtocol,
+          error: error.message
+        });
+        res = await runPreSearchFallback('auto');
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    res = await runPreSearchFallback(config.aiWikiMode);
+  }
 
   const reply = res.reply;
   if (!reply) throw new Error('AI API returned empty content');
@@ -740,8 +813,9 @@ async function requestAiReply(sender, content) {
     aiPlayerHistories.set(playerKey, { updatedAt: Date.now(), messages: nextHistory });
   }
 
-  return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed, wikiTitles };
+  return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed, wikiTitles, wikiMethod };
 }
+
 
 function handleAiWhisper(currentBot, plainText, jsonMessage) {
   if (!config.aiEnabled || !config.aiApiUrl || stopping || bot !== currentBot || state.status !== 'online') {
@@ -787,7 +861,7 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
   log('info', 'ai whisper detected', { sender: whisper.sender, content: whisper.content.slice(0, 120) });
 
   requestAiReply(whisper.sender, whisper.content)
-    .then(async ({ reply, protocol, fallbackUsed, wikiTitles }) => {
+    .then(async ({ reply, protocol, fallbackUsed, wikiTitles, wikiMethod }) => {
       if (stopping || bot !== currentBot || state.status !== 'online') return;
       const prefix = `${config.aiReplyCommand} ${whisper.sender} `;
       const maxChunk = Math.max(16, Math.min(config.aiMaxReplyLength, 250 - prefix.length));
@@ -805,16 +879,28 @@ function handleAiWhisper(currentBot, plainText, jsonMessage) {
         command: config.aiReplyCommand,
         protocol,
         fallbackUsed,
+        wikiMethod,
         wikiTitles,
         chunks: chunks.length,
         reply: reply.slice(0, 160)
       });
     })
     .catch((error) => {
+      const errMsg = error && error.message ? error.message : String(error);
+      const isTimeout = Boolean(
+        (error && (error.name === 'TimeoutError' || error.name === 'AbortError' || error.code === 'ABORT_ERR'))
+        || /timeout|timed out|aborted due to timeout/i.test(errMsg)
+      );
       log('warn', 'ai whisper reply failed', {
         sender: whisper.sender,
-        error: error && error.message ? error.message : String(error)
+        isTimeout,
+        error: errMsg
       });
+      if (isTimeout && !stopping && bot === currentBot && state.status === 'online') {
+        try {
+          currentBot.chat(`${config.aiReplyCommand} ${whisper.sender} 抱歉，刚才查询思考超时了，可以稍后再问我一次。`);
+        } catch {}
+      }
     })
     .finally(() => {
       aiInFlightPlayers.delete(playerKey);

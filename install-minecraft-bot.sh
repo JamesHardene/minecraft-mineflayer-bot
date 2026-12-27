@@ -954,7 +954,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_AI_SERVICE_TIER ''
     write_env_value MC_AI_REPLY_COMMAND '/m'
     write_env_value MC_AI_SYSTEM_PROMPT ''
-    write_env_value MC_AI_TIMEOUT_SECONDS '20'
+    write_env_value MC_AI_TIMEOUT_SECONDS '45'
     write_env_value MC_AI_COOLDOWN_SECONDS '5'
     write_env_value MC_AI_MAX_RPM '20'
     write_env_value MC_AI_MAX_RPH '200'
@@ -1070,7 +1070,7 @@ else
     printf 'MC_AI_REPLY_COMMAND="/m"\n' >> "$CONFIG_FILE"
   fi
   if ! grep -q '^MC_AI_TIMEOUT_SECONDS=' "$CONFIG_FILE"; then
-    printf 'MC_AI_TIMEOUT_SECONDS="20"\n' >> "$CONFIG_FILE"
+    printf 'MC_AI_TIMEOUT_SECONDS="45"\n' >> "$CONFIG_FILE"
   fi
   if ! grep -q '^MC_AI_COOLDOWN_SECONDS=' "$CONFIG_FILE"; then
     printf 'MC_AI_COOLDOWN_SECONDS="5"\n' >> "$CONFIG_FILE"

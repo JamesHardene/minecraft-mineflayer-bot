@@ -692,7 +692,7 @@ const AI_CONFIG_FIELDS = [
   { key: 'MC_AI_MAX_RPM', label: '全局每分钟上限 RPM (0=不限)', fallback: '20' },
   { key: 'MC_AI_MAX_RPH', label: '全局每小时上限 RPH (0=不限)', fallback: '200' },
   { key: 'MC_AI_MAX_CONCURRENT', label: '最大并发请求数 (1-20)', fallback: '3' },
-  { key: 'MC_AI_TIMEOUT_SECONDS', label: '请求超时 (秒, 3-120)', fallback: '20' },
+  { key: 'MC_AI_TIMEOUT_SECONDS', label: '请求超时 (秒, 3-180)', fallback: '45' },
   { key: 'MC_AI_REPLY_COMMAND', label: '私信回复指令', fallback: '/m' },
   { key: 'MC_AI_SYSTEM_PROMPT', label: '系统提示词（输入 CLEAR 恢复默认）', fallback: '默认 Minecraft 助手提示词', clearable: true },
   { key: 'MC_AI_MAX_REPLY_LENGTH', label: '单条最大字数 (30-240)', fallback: '180' },
@@ -714,7 +714,7 @@ function buildAiAdminPayload(baseAction, draft, secretState, extra = {}) {
     model: draft.MC_AI_MODEL || 'gpt-4o-mini',
     reasoningEffort: draft.MC_AI_REASONING_EFFORT || '',
     serviceTier: draft.MC_AI_SERVICE_TIER || '',
-    timeoutSeconds: Number(draft.MC_AI_TIMEOUT_SECONDS || 30),
+    timeoutSeconds: Number(draft.MC_AI_TIMEOUT_SECONDS || 45),
     ...extra
   };
   if (secretState.aiApiKey.action === 'set') {
@@ -974,7 +974,7 @@ async function runAiWizard(draft, secretState) {
   await askInt('全局每分钟上限 RPM（0=不限）', 'MC_AI_MAX_RPM', '20');
   await askInt('全局每小时上限 RPH（0=不限）', 'MC_AI_MAX_RPH', '200');
   await askInt('最大并发请求数（1-20）', 'MC_AI_MAX_CONCURRENT', '3');
-  await askInt('单次请求超时（秒，3-120）', 'MC_AI_TIMEOUT_SECONDS', '20');
+  await askInt('单次请求超时（秒，3-180）', 'MC_AI_TIMEOUT_SECONDS', '45');
 
   // Step 7: Context toggle & limit
   process.stdout.write(`\n${paint('1;36', '[7/7] 上下文记忆与开关')}\n`);

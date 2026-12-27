@@ -158,7 +158,7 @@ function validate(values) {
   const aiReplyCmd = String(values.MC_AI_REPLY_COMMAND || '/m').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(aiReplyCmd)) fail('MC_AI_REPLY_COMMAND must be a short slash command such as /m');
   values.MC_AI_REPLY_COMMAND = aiReplyCmd;
-  values.MC_AI_TIMEOUT_SECONDS = integer('MC_AI_TIMEOUT_SECONDS', values.MC_AI_TIMEOUT_SECONDS || '20', 3, 120);
+  values.MC_AI_TIMEOUT_SECONDS = integer('MC_AI_TIMEOUT_SECONDS', values.MC_AI_TIMEOUT_SECONDS || '45', 3, 180);
   values.MC_AI_COOLDOWN_SECONDS = integer('MC_AI_COOLDOWN_SECONDS', values.MC_AI_COOLDOWN_SECONDS === undefined || values.MC_AI_COOLDOWN_SECONDS === '' ? '5' : values.MC_AI_COOLDOWN_SECONDS, 0, 300);
   values.MC_AI_MAX_RPM = integer('MC_AI_MAX_RPM', values.MC_AI_MAX_RPM === undefined || values.MC_AI_MAX_RPM === '' ? '20' : values.MC_AI_MAX_RPM, 0, 600);
   values.MC_AI_MAX_RPH = integer('MC_AI_MAX_RPH', values.MC_AI_MAX_RPH === undefined || values.MC_AI_MAX_RPH === '' ? '200' : values.MC_AI_MAX_RPH, 0, 10000);
@@ -331,7 +331,7 @@ async function main(request) {
     const model = String(request.model || values.MC_AI_MODEL || 'gpt-4o-mini').trim();
     const reasoningEffort = String(request.reasoningEffort !== undefined ? request.reasoningEffort : (values.MC_AI_REASONING_EFFORT || '')).trim();
     const serviceTier = String(request.serviceTier !== undefined ? request.serviceTier : (values.MC_AI_SERVICE_TIER || '')).trim();
-    const timeoutSec = Number(request.timeoutSeconds || values.MC_AI_TIMEOUT_SECONDS || 30);
+    const timeoutSec = Number(request.timeoutSeconds || values.MC_AI_TIMEOUT_SECONDS || 45);
     const prompt = String(request.prompt || '请用一句话简短打个招呼，不超过20个字。').trim();
     const result = await sendAiRequest({
       apiUrl,
@@ -343,7 +343,7 @@ async function main(request) {
       reasoningEffort,
       serviceTier,
       maxTokens: 160,
-      timeoutMs: Math.max(5000, Math.min(120000, (Number.isFinite(timeoutSec) ? timeoutSec : 30) * 1000)),
+      timeoutMs: Math.max(5000, Math.min(180000, (Number.isFinite(timeoutSec) ? timeoutSec : 45) * 1000)),
       stream: true
     });
     return { ok: true, result };

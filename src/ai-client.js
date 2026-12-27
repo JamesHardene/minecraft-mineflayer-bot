@@ -294,6 +294,11 @@ function cleanReplyText(text) {
     .trim();
 }
 
+function safeJsonParse(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  try { return JSON.parse(String(raw || '{}')); } catch { return {}; }
+}
+
 function buildRequestSpec({
   apiUrl,
   apiKey,
@@ -301,6 +306,8 @@ function buildRequestSpec({
   model,
   systemPrompt,
   messages,
+  rawConversation,
+  tools,
   reasoningEffort,
   serviceTier,
   maxTokens = 260,
@@ -312,15 +319,18 @@ function buildRequestSpec({
   const key = String(apiKey || '').trim();
   const effort = String(reasoningEffort || '').trim().toLowerCase();
   const tier = String(serviceTier || '').trim();
+  const hasTools = Array.isArray(tools) && tools.length > 0;
   const headers = { 'Content-Type': 'application/json' };
   let body = {};
 
   if (protocol === 'openai_responses') {
     if (key) headers.Authorization = `Bearer ${key}`;
-    const input = messages.map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m.content || '')
-    }));
+    const input = Array.isArray(rawConversation)
+      ? rawConversation
+      : messages.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: String(m.content || '')
+        }));
     body = {
       model,
       input,
@@ -328,18 +338,32 @@ function buildRequestSpec({
       stream: Boolean(stream)
     };
     if (systemPrompt) body.instructions = systemPrompt;
+    if (hasTools) {
+      body.tools = tools.map((t) => ({
+        type: 'function',
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters
+      }));
+      body.tool_choice = 'auto';
+    }
     if (effort && effort !== 'auto') body.reasoning = { effort };
     if (tier && tier !== 'auto') body.service_tier = tier;
   } else if (protocol === 'openai_chat') {
     if (key) headers.Authorization = `Bearer ${key}`;
-    const chatMessages = [];
-    if (systemPrompt) chatMessages.push({ role: 'system', content: systemPrompt });
-    for (const m of messages) {
-      chatMessages.push({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: String(m.content || '')
-      });
-    }
+    const chatMessages = Array.isArray(rawConversation)
+      ? rawConversation
+      : (() => {
+          const arr = [];
+          if (systemPrompt) arr.push({ role: 'system', content: systemPrompt });
+          for (const m of messages) {
+            arr.push({
+              role: m.role === 'assistant' ? 'assistant' : 'user',
+              content: String(m.content || '')
+            });
+          }
+          return arr;
+        })();
     body = {
       model,
       messages: chatMessages,
@@ -347,16 +371,29 @@ function buildRequestSpec({
       temperature: 0.7,
       stream: Boolean(stream)
     };
+    if (hasTools) {
+      body.tools = tools.map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters
+        }
+      }));
+      body.tool_choice = 'auto';
+    }
     if (stream) body.stream_options = { include_usage: true };
     if (effort && effort !== 'auto') body.reasoning_effort = effort;
     if (tier && tier !== 'auto') body.service_tier = tier;
   } else if (protocol === 'anthropic') {
     if (key) headers['x-api-key'] = key;
     headers['anthropic-version'] = ANTHROPIC_VERSION;
-    const anthMessages = messages.map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m.content || '')
-    }));
+    const anthMessages = Array.isArray(rawConversation)
+      ? rawConversation
+      : messages.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: String(m.content || '')
+        }));
     body = {
       model,
       messages: anthMessages,
@@ -364,6 +401,13 @@ function buildRequestSpec({
       stream: Boolean(stream)
     };
     if (systemPrompt) body.system = systemPrompt;
+    if (hasTools) {
+      body.tools = tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters
+      }));
+    }
     if (effort && effort !== 'auto' && effort !== 'none') {
       const budget = EFFORT_BUDGET_MAP[effort] || 2048;
       body.thinking = { type: 'enabled', budget_tokens: budget };
@@ -371,10 +415,12 @@ function buildRequestSpec({
     }
   } else if (protocol === 'gemini') {
     if (key) headers['x-goog-api-key'] = key;
-    const contents = messages.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: String(m.content || '') }]
-    }));
+    const contents = Array.isArray(rawConversation)
+      ? rawConversation
+      : messages.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: String(m.content || '') }]
+        }));
     body = {
       contents,
       generationConfig: {
@@ -384,6 +430,15 @@ function buildRequestSpec({
     };
     if (systemPrompt) {
       body.systemInstruction = { parts: [{ text: systemPrompt }] };
+    }
+    if (hasTools) {
+      body.tools = [{
+        functionDeclarations: tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters
+        }))
+      }];
     }
     if (effort && effort !== 'auto') {
       const budget = effort === 'none' ? 0 : (EFFORT_BUDGET_MAP[effort] || 2048);
@@ -395,6 +450,56 @@ function buildRequestSpec({
 
   return { endpoint, headers, body };
 }
+
+function extractToolCalls(protocol, data) {
+  if (!data || typeof data !== 'object') return [];
+  if (protocol === 'openai_responses') {
+    const out = Array.isArray(data.output) ? data.output : [];
+    return out
+      .filter((item) => item && item.type === 'function_call' && item.name)
+      .map((item) => ({
+        id: item.call_id || item.id || `call_${Math.random().toString(16).slice(2)}`,
+        name: item.name,
+        args: safeJsonParse(item.arguments)
+      }));
+  }
+  if (protocol === 'openai_chat') {
+    const choice = Array.isArray(data.choices) ? data.choices[0] : null;
+    const calls = choice && choice.message && Array.isArray(choice.message.tool_calls)
+      ? choice.message.tool_calls
+      : [];
+    return calls
+      .filter((tc) => tc && tc.function && tc.function.name)
+      .map((tc) => ({
+        id: tc.id || `call_${Math.random().toString(16).slice(2)}`,
+        name: tc.function.name,
+        args: safeJsonParse(tc.function.arguments)
+      }));
+  }
+  if (protocol === 'anthropic') {
+    const blocks = Array.isArray(data.content) ? data.content : [];
+    return blocks
+      .filter((b) => b && b.type === 'tool_use' && b.name)
+      .map((b) => ({
+        id: b.id || `toolu_${Math.random().toString(16).slice(2)}`,
+        name: b.name,
+        args: safeJsonParse(b.input)
+      }));
+  }
+  if (protocol === 'gemini') {
+    const cand = Array.isArray(data.candidates) ? data.candidates[0] : null;
+    const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+    return parts
+      .filter((p) => p && p.functionCall && p.functionCall.name)
+      .map((p, i) => ({
+        id: `${p.functionCall.name}_${i}`,
+        name: p.functionCall.name,
+        args: safeJsonParse(p.functionCall.args)
+      }));
+  }
+  return [];
+}
+
 
 function extractTextFromNonStream(protocol, data) {
   if (!data || typeof data !== 'object') return { text: '', outputTokens: null };
@@ -522,7 +627,7 @@ async function executeSingleRequest(options) {
     const reply = cleanReplyText(text);
     const chars = Array.from(reply).length;
     const estTokens = outputTokens ?? Math.max(1, Math.round(chars * 0.7));
-    return {
+    const result = {
       ok: true,
       protocol,
       endpoint: spec.endpoint,
@@ -536,6 +641,8 @@ async function executeSingleRequest(options) {
       tokensPerSec: Number((estTokens / (totalMs / 1000)).toFixed(1)),
       charsPerSec: Number((chars / (totalMs / 1000)).toFixed(1))
     };
+    if (options.includeRawData) result.rawData = data;
+    return result;
   }
 
   const reader = response.body.getReader();
@@ -596,6 +703,150 @@ async function executeSingleRequest(options) {
   };
 }
 
+function buildInitialConversation(protocol, systemPrompt, messages) {
+  if (protocol === 'openai_responses') {
+    return messages.map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m.content || '')
+    }));
+  }
+  if (protocol === 'openai_chat') {
+    const arr = [];
+    if (systemPrompt) arr.push({ role: 'system', content: systemPrompt });
+    for (const m of messages) {
+      arr.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || '')
+      });
+    }
+    return arr;
+  }
+  if (protocol === 'anthropic') {
+    return messages.map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m.content || '')
+    }));
+  }
+  if (protocol === 'gemini') {
+    return messages.map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: String(m.content || '') }]
+    }));
+  }
+  return [];
+}
+
+function appendToolRound(protocol, conversation, rawResponseData, toolResults) {
+  if (protocol === 'openai_responses') {
+    const outItems = Array.isArray(rawResponseData.output) ? rawResponseData.output : [];
+    const next = [...conversation, ...outItems];
+    for (const tr of toolResults) {
+      next.push({
+        type: 'function_call_output',
+        call_id: tr.id,
+        output: String(tr.output || '')
+      });
+    }
+    return next;
+  }
+  if (protocol === 'openai_chat') {
+    const choice = Array.isArray(rawResponseData.choices) ? rawResponseData.choices[0] : null;
+    const assistantMsg = choice && choice.message ? choice.message : { role: 'assistant', content: '' };
+    const next = [...conversation, assistantMsg];
+    for (const tr of toolResults) {
+      next.push({
+        role: 'tool',
+        tool_call_id: tr.id,
+        content: String(tr.output || '')
+      });
+    }
+    return next;
+  }
+  if (protocol === 'anthropic') {
+    const assistantContent = Array.isArray(rawResponseData.content) ? rawResponseData.content : [];
+    const userBlocks = toolResults.map((tr) => ({
+      type: 'tool_result',
+      tool_use_id: tr.id,
+      content: String(tr.output || '')
+    }));
+    return [
+      ...conversation,
+      { role: 'assistant', content: assistantContent },
+      { role: 'user', content: userBlocks }
+    ];
+  }
+  if (protocol === 'gemini') {
+    const cand = Array.isArray(rawResponseData.candidates) ? rawResponseData.candidates[0] : null;
+    const modelContent = cand && cand.content ? cand.content : { role: 'model', parts: [] };
+    const responseParts = toolResults.map((tr) => ({
+      functionResponse: {
+        name: tr.name,
+        response: { result: String(tr.output || '') }
+      }
+    }));
+    return [
+      ...conversation,
+      modelContent,
+      { role: 'user', parts: responseParts }
+    ];
+  }
+  return conversation;
+}
+
+function isToolsUnsupportedError(error) {
+  if (!error) return false;
+  if (![400, 404, 422, 501].includes(error.status)) return false;
+  return /tool|function|unsupported|not\s+supported|unknown\s+field|unrecognized/i.test(String(error.message || ''));
+}
+
+async function executeWithTools(options) {
+  const {
+    protocol,
+    tools,
+    onToolCall,
+    maxToolRounds = 2,
+    timeoutMs = 45000
+  } = options;
+  const deadline = Date.now() + timeoutMs;
+  let conversation = buildInitialConversation(protocol, options.systemPrompt, options.messages || []);
+  const toolLogs = [];
+
+  for (let round = 0; round <= maxToolRounds; round += 1) {
+    const remainingMs = Math.max(3000, deadline - Date.now());
+    const allowToolsThisRound = round < maxToolRounds && Array.isArray(tools) && tools.length > 0;
+    const res = await executeSingleRequest({
+      ...options,
+      protocol,
+      stream: false,
+      timeoutMs: remainingMs,
+      rawConversation: conversation,
+      tools: allowToolsThisRound ? tools : undefined,
+      includeRawData: true
+    });
+
+    const calls = allowToolsThisRound ? extractToolCalls(protocol, res.rawData) : [];
+    if (calls.length === 0 || typeof onToolCall !== 'function') {
+      const { rawData, ...clean } = res;
+      return { ...clean, toolCalls: toolLogs };
+    }
+
+    const toolResults = [];
+    for (const call of calls.slice(0, 3)) {
+      let output = '';
+      try {
+        output = await onToolCall(call.name, call.args);
+      } catch (err) {
+        output = `工具调用失败：${err && err.message ? err.message : String(err)}`;
+      }
+      toolLogs.push({ name: call.name, args: call.args });
+      toolResults.push({ id: call.id, name: call.name, output: String(output || '') });
+    }
+    conversation = appendToolRound(protocol, conversation, res.rawData, toolResults);
+  }
+
+  throw new Error('AI API exceeded tool call rounds without final reply');
+}
+
 function shouldFallbackToChat(error) {
   if (!error) return false;
   if ([404, 405, 501].includes(error.status)) return true;
@@ -612,20 +863,43 @@ async function sendAiRequest(options) {
     : (info.detectedProtocol || 'openai_responses');
 
   const allowChatFallback = (options.protocol === 'auto' || !options.protocol || (requested === 'openai_responses' && info.kind !== 'full'));
+  const useTools = !options.stream && Array.isArray(options.tools) && options.tools.length > 0 && typeof options.onToolCall === 'function';
+  const runner = (proto, extra = {}) => (
+    useTools && !extra.disableTools
+      ? executeWithTools({ ...options, ...extra, protocol: proto })
+      : executeSingleRequest({ ...options, ...extra, protocol: proto, tools: undefined })
+  );
 
   try {
-    const res = await executeSingleRequest({ ...options, protocol: requested });
+    const res = await runner(requested);
     if (!res.reply) throw new Error('AI API 返回了空内容');
-    return { ...res, fallbackUsed: null };
+    return { ...res, fallbackUsed: null, toolsUnsupported: false };
   } catch (error) {
     if (requested === 'openai_responses' && allowChatFallback && shouldFallbackToChat(error)) {
-      const res = await executeSingleRequest({ ...options, protocol: 'openai_chat' });
-      if (!res.reply) throw new Error('AI API 返回了空内容');
-      return { ...res, fallbackUsed: 'openai_chat' };
+      try {
+        const res = await runner('openai_chat');
+        if (!res.reply) throw new Error('AI API 返回了空内容');
+        return { ...res, fallbackUsed: 'openai_chat', toolsUnsupported: false };
+      } catch (chatErr) {
+        if (useTools && isToolsUnsupportedError(chatErr)) {
+          const err = new Error(chatErr.message);
+          err.toolsUnsupported = true;
+          err.protocol = 'openai_chat';
+          throw err;
+        }
+        throw chatErr;
+      }
+    }
+    if (useTools && isToolsUnsupportedError(error)) {
+      const err = new Error(error.message);
+      err.toolsUnsupported = true;
+      err.protocol = requested;
+      throw err;
     }
     throw error;
   }
 }
+
 
 function isValidPlayerName(name) {
   return /^\.?[A-Za-z0-9_]{2,16}$/.test(String(name || ''));
