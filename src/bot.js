@@ -325,7 +325,7 @@ const config = {
   aiSystemPrompt: validateOptionalSingleLine(
     'MC_AI_SYSTEM_PROMPT',
     process.env.MC_AI_SYSTEM_PROMPT || '',
-    '你是一个在 Minecraft 服务器里挂机的友好玩家助手，请用简短自然的中文回复私信，不要使用 Markdown 格式，单条回复尽量控制在 100 字以内。',
+    '你是 Minecraft 服务器里的友好玩家助手，请用简短自然的中文回复私信。回答 MC 问题时先直接给出明确结论（能/不能/分条件），再用 1-2 句说清核心机制和 Java/基岩版差异（如有），一次说透。已提供 Wiki 参考资料时直接以资料为准作答；被追问是否确定时直接说明依据或明确指出资料未覆盖之处，禁止和稀泥或说「我也不太确定」。严禁在结尾反问「要不要我帮你再查/确认/展开」等诱导追问的话。禁止使用 Markdown，尽量控制在 120 字以内。',
     2000
   ),
   aiReplyCommand: validateSlashCommand('MC_AI_REPLY_COMMAND', process.env.MC_AI_REPLY_COMMAND || '/m', '/m'),
@@ -759,6 +759,10 @@ async function requestAiReply(sender, content, hooks = {}) {
   const history = useContext && record
     ? record.messages.slice(-(config.aiMaxHistory * 2))
     : [];
+  const priorWiki = useContext && record && record.lastWiki && record.lastWiki.contextText
+    && (now - (record.lastWiki.updatedAt || 0) <= config.aiHistoryTtlMs)
+    ? record.lastWiki
+    : null;
 
   const messages = [
     ...history,
@@ -767,10 +771,16 @@ async function requestAiReply(sender, content, hooks = {}) {
 
   const wikiTitles = [];
   let wikiMethod = 'none';
+  let latestWikiSnapshot = null;
   const notifyWikiLookup = (q) => {
     if (hooks && typeof hooks.onWikiLookupStart === 'function') {
       hooks.onWikiLookupStart(q);
     }
+  };
+
+  const appendPriorWikiPrompt = (basePrompt) => {
+    if (!priorWiki) return basePrompt;
+    return `${basePrompt}\n\n以下是上一轮已从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料（仅在玩家追问上一轮话题如「确定吗/为什么/版本差异」时直接以此为依据给出明确答复；若玩家已切换话题则忽略，且禁止反问要不要再查）：\n${priorWiki.contextText}`;
   };
 
   const runPreSearchFallback = async (modeForPreSearch) => {
@@ -789,7 +799,13 @@ async function requestAiReply(sender, content, hooks = {}) {
           for (const p of wikiRes.pages) {
             if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
           }
-          promptWithWiki = `${config.aiSystemPrompt}\n\n以下是从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料，请优先以这些准确信息回答玩家问题，但保持简短自然、不使用 Markdown：\n${wikiRes.contextText}`;
+          latestWikiSnapshot = {
+            query: wikiRes.query,
+            titles: [...wikiTitles],
+            contextText: wikiRes.contextText.slice(0, 1500),
+            updatedAt: Date.now()
+          };
+          promptWithWiki = `${config.aiSystemPrompt}\n\n以下是从中文 Minecraft Wiki（${config.aiWikiBaseUrl}）检索到的参考资料，请直接以这些资料为准先给明确结论再简述关键机制；若资料未提及某细节请直接说明，禁止含糊推诿或反问要不要帮你再查，不使用 Markdown：\n${wikiRes.contextText}`;
           log('info', 'ai wiki context attached', {
             sender,
             query: wikiRes.query,
@@ -806,6 +822,16 @@ async function requestAiReply(sender, content, hooks = {}) {
           error: error && error.message ? error.message : String(error)
         });
       }
+    } else if (priorWiki) {
+      wikiMethod = 'history_context';
+      for (const t of priorWiki.titles || []) {
+        if (t && !wikiTitles.includes(t)) wikiTitles.push(t);
+      }
+      promptWithWiki = appendPriorWikiPrompt(config.aiSystemPrompt);
+      log('info', 'ai wiki context reused from history', {
+        sender,
+        titles: wikiTitles
+      });
     }
     return sendAiRequest({
       apiUrl: config.aiApiUrl,
@@ -840,7 +866,7 @@ async function requestAiReply(sender, content, hooks = {}) {
         ? 'openai_chat'
         : config.aiProtocol;
       const focusKeywords = extractFocusKeywords(content);
-      const toolSystemPrompt = `${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后再简短自然作答，不要凭记忆猜测，也不要使用 Markdown。普通闲聊无需调用。`;
+      const toolSystemPrompt = appendPriorWikiPrompt(`${config.aiSystemPrompt}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（${config.aiWikiBaseUrl}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后直接给出明确结论，禁止含糊推诿或在结尾反问要不要帮你再查，不使用 Markdown。普通闲聊无需调用。`);
       try {
         res = await sendAiRequest({
           apiUrl: config.aiApiUrl,
@@ -869,6 +895,16 @@ async function requestAiReply(sender, content, hooks = {}) {
                 for (const p of wikiRes.pages) {
                   if (p.title && !wikiTitles.includes(p.title)) wikiTitles.push(p.title);
                 }
+              }
+              if (wikiRes && wikiRes.contextText) {
+                const prevText = latestWikiSnapshot ? latestWikiSnapshot.contextText : '';
+                const merged = prevText ? `${prevText}\n\n${wikiRes.contextText}` : wikiRes.contextText;
+                latestWikiSnapshot = {
+                  query: q,
+                  titles: [...wikiTitles],
+                  contextText: merged.slice(0, 1500),
+                  updatedAt: Date.now()
+                };
               }
               log('info', 'ai wiki tool called', {
                 sender,
@@ -941,7 +977,11 @@ async function requestAiReply(sender, content, hooks = {}) {
       { role: 'user', content: `[${sender}] ${content}` },
       { role: 'assistant', content: reply }
     ].slice(-(config.aiMaxHistory * 2));
-    aiPlayerHistories.set(playerKey, { updatedAt: Date.now(), messages: nextHistory });
+    aiPlayerHistories.set(playerKey, {
+      updatedAt: Date.now(),
+      messages: nextHistory,
+      lastWiki: latestWikiSnapshot || priorWiki || null
+    });
   }
 
   return { reply, protocol: res.protocol, fallbackUsed: res.fallbackUsed, wikiTitles, wikiMethod };

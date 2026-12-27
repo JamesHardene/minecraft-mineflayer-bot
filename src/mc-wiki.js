@@ -1,8 +1,9 @@
 'use strict';
 
-const MC_WIKI_MODES = ['auto', 'always', 'prefix', 'off'];
+const MC_WIKI_MODES = ['auto', 'pre_search', 'always', 'prefix', 'off'];
 const MC_WIKI_MODE_LABELS = {
   auto: '自动（优先模型 Tool Calling 查 Wiki，不支持时自动降级/回退前置检索）',
+  pre_search: '智能前置检索（仅 MC 问题直接查 Wiki，跳过 Tool Calling，推荐中转站使用）',
   always: '总是查询（每条私信均尝试检索 Wiki）',
   prefix: '仅前缀触发（私信以 wiki 开头，如 wiki 信标）',
   off: '关闭'
@@ -197,7 +198,8 @@ function extractWikiQuery(rawMessage, mode = 'auto') {
   if (CASUAL_ONLY_RE.test(text)) return null;
   if (MC_AUTO_TRIGGER_RE.test(text)) {
     const q = cleanSearchQuery(text);
-    return q ? { query: q, rawQuery: text, reason: 'auto' } : null;
+    const reason = normalizedMode === 'pre_search' ? 'pre_search' : 'auto';
+    return q ? { query: q, rawQuery: text, reason } : null;
   }
   return null;
 }

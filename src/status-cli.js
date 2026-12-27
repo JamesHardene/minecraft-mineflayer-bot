@@ -1072,6 +1072,12 @@ async function runAiToolTestInteractive(draft, secretState) {
         draft.MC_AI_PROTOCOL = 'openai_chat';
         process.stdout.write(`${paint('32', '已切换协议为 openai_chat（请按 s 保存并重启服务生效）。')}\n`);
       }
+    } else if (!report.recommendedProtocol && draft.MC_AI_WIKI_MODE !== 'pre_search') {
+      const switchPre = await promptLine('当前中转站未响应工具调用，是否直接切换 Wiki 模式为 pre_search（智能前置检索，重启后首句即 0 等待）？[Y/n]：');
+      if (switchPre === '' || (switchPre && ['y', 'yes'].includes(switchPre.toLowerCase()))) {
+        draft.MC_AI_WIKI_MODE = 'pre_search';
+        process.stdout.write(`${paint('32', '已切换 Wiki 模式为 pre_search（请按 s 保存并重启服务生效）。')}\n`);
+      }
     }
     return report;
   } catch (error) {
