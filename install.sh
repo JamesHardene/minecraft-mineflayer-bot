@@ -121,14 +121,11 @@ github_release_urls() {
       fi
     done
   fi
-  for url in \
-    "https://ghfast.top/https://github.com/${REPO}/${suffix}" \
-    "https://github.com/${REPO}/${suffix}"; do
-    if [[ -z "${seen[$url]:-}" ]]; then
-      seen["$url"]=1
-      printf '%s\n' "$url"
-    fi
-  done
+  url="https://github.com/${REPO}/${suffix}"
+  if [[ -z "${seen[$url]:-}" ]]; then
+    seen["$url"]=1
+    printf '%s\n' "$url"
+  fi
 }
 
 resolve_release() {
@@ -147,7 +144,7 @@ resolve_release() {
     tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   fi
   if [[ -z "${tag:-}" ]]; then
-    warn '无法直连 GitHub API 获取 latest Release，尝试通过镜像解析跳转'
+    warn '无法通过 GitHub API 获取 latest Release，尝试通过页面跳转解析'
     while IFS= read -r candidate; do
       valid_https_url "$candidate" || continue
       effective_url=$(curl --proto '=https' --proto-redir '=https' -fsSLI --retry 2 --connect-timeout 10 --max-time 20 \
@@ -198,7 +195,7 @@ resolve_checksum_asset() {
       checksum_names=("$name")
     fi
   else
-    warn '无法直连 GitHub API 获取校验和摘要，尝试通过镜像下载校验和文件'
+    warn '无法通过 GitHub API 获取校验和摘要，尝试直接下载校验和文件'
   fi
   if ((${#checksum_names[@]} == 0)); then
     checksum_names=("${ASSET_NAME}.sha256" 'SHA256SUMS')

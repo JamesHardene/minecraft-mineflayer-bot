@@ -241,13 +241,9 @@ Mineflayer 没有通用的客户端接口读取服务端真实 TPS/MSPT，当前
 
 ## GitHub 和 npm 网络探测
 
-安装依赖前，脚本会对 GitHub 直连执行两次 HTTPS 探测，并尝试镜像。默认镜像包含：
+安装依赖前，脚本默认只对 GitHub 官方直连（`https://github.com`）执行 HTTPS 探测，不内置第三方 GitHub 加速或镜像。如需自定义镜像，可显式设置 `MCBOT_GITHUB_MIRRORS`。
 
-```text
-https://ghfast.top/https://github.com
-```
-
-直连耗时不超过 `MCBOT_GITHUB_MAX_LATENCY`（默认 2.5 秒）时优先使用直连；直连失败或质量较差时选择可用候选。选择结果写入 `/opt/minecraft-bot/.network.env`，不包含账号密码，也不会通过管道执行远程脚本。当前安装所需的 Node/Mineflayer 依赖来自 npm registry，所以实际下载回退由下面的 npm registry 探测负责；GitHub 选择结果供后续需要 GitHub 下载的扩展使用。
+直连耗时不超过 `MCBOT_GITHUB_MAX_LATENCY`（默认 2.5 秒）时优先使用直连；若显式配置了 `MCBOT_GITHUB_MIRRORS` 且直连不可用或质量较差，才会切换到自定义镜像。选择结果写入 `/opt/minecraft-bot/.network.env`，不包含账号密码，也不会通过管道执行远程脚本。当前安装所需的 Node/Mineflayer 依赖来自 npm registry，所以实际下载回退由下面的 npm registry 探测负责；GitHub 选择结果供后续需要 GitHub 下载的扩展使用。
 
 Mineflayer 实际通过 npm 安装，因此脚本还会探测：
 
@@ -257,7 +253,7 @@ Mineflayer 实际通过 npm 安装，因此脚本还会探测：
 会选择可用的 registry 写入 `/opt/minecraft-bot/.npmrc`。可在网络环境特殊时追加候选：
 
 ```bash
-sudo MCBOT_GITHUB_MIRRORS='https://ghfast.top/https://github.com,https://your-mirror.example/github' \
+sudo MCBOT_GITHUB_MIRRORS='https://your-mirror.example/github' \
   MCBOT_NPM_REGISTRIES='https://registry.example.com' \
   ./install-minecraft-bot.sh ...
 ```

@@ -360,12 +360,12 @@ append_csv_candidates() {
 # Probe GitHub before npm installation. The selected URL is recorded for future downloads.
 GITHUB_MAX_LATENCY=${MCBOT_GITHUB_MAX_LATENCY:-2.5}
 [[ "$GITHUB_MAX_LATENCY" =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'MCBOT_GITHUB_MAX_LATENCY 必须是数字（单位：秒）'
-GITHUB_CANDIDATES=("https://github.com" "https://ghfast.top/https://github.com")
+GITHUB_CANDIDATES=("https://github.com")
 if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
   while IFS= read -r candidate; do GITHUB_CANDIDATES+=("$candidate"); done < <(append_csv_candidates "$MCBOT_GITHUB_MIRRORS")
 fi
 
-info '检测 GitHub 直连和镜像连通性'
+info '检测 GitHub 连通性'
 github_direct_time=''
 github_direct_url='https://github.com'
 github_best_url=''
@@ -404,10 +404,10 @@ elif [[ -n "$github_best_mirror_url" ]]; then
   warn "GitHub 直连不可用或质量较差，切换到镜像 $GITHUB_BASE_URL"
 elif [[ -n "$github_best_url" ]]; then
   GITHUB_BASE_URL=$github_best_url
-  warn "GitHub 镜像不可用，保留可访问的直连地址 $GITHUB_BASE_URL"
+  info "使用可访问的 GitHub 直连地址 $GITHUB_BASE_URL"
 else
   GITHUB_BASE_URL=''
-  warn 'GitHub 直连和镜像均不可用；本次安装没有依赖 GitHub 下载，继续探测 npm registry'
+  warn 'GitHub 不可用；本次安装没有依赖 GitHub 下载，继续探测 npm registry'
 fi
 
 NPM_CANDIDATES=("https://registry.npmjs.org" "https://registry.npmmirror.com")
