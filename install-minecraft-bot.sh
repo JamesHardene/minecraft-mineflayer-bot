@@ -315,6 +315,8 @@ REPO=${MCBOT_GITHUB_REPO:-JamesHardene/minecraft-mineflayer-bot}
 RELEASE_TAG=${1:-${MCBOT_RELEASE_TAG:-latest}}
 RELEASE_SHA256=${MCBOT_RELEASE_SHA256:-}
 ASSET_NAME=minecraft-bot-debian.zip
+NETWORK_ENV=/opt/minecraft-bot/.network.env
+SAVED_GITHUB_BASE_URL=''
 WORK_DIR=''
 
 info() { printf '[mcbot-update] %s\n' "$*"; }
@@ -334,6 +336,21 @@ valid_https_url() {
   local url=$1
   [[ "$url" == https://* ]] || return 1
   [[ "$url" != *$'\n'* && "$url" != *$'\r'* && "$url" != *[[:space:]]* ]]
+}
+
+load_network_preference() {
+  [[ -r "$NETWORK_ENV" ]] || return 0
+  local raw
+  raw=$(sed -n 's/^[[:space:]]*GITHUB_BASE_URL=//p' "$NETWORK_ENV" | tail -n 1)
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  raw="${raw#\"}"
+  raw="${raw%\"}"
+  raw="${raw%/}"
+  if [[ -n "$raw" ]] && valid_https_url "$raw"; then
+    SAVED_GITHUB_BASE_URL=$raw
+    info "读取网络测速偏好：GITHUB_BASE_URL=$SAVED_GITHUB_BASE_URL"
+  fi
 }
 
 ensure_tools() {
@@ -369,6 +386,13 @@ github_release_urls() {
       fi
     done
   fi
+  if [[ -n "$SAVED_GITHUB_BASE_URL" ]]; then
+    url="${SAVED_GITHUB_BASE_URL}/${REPO}/${suffix}"
+    if [[ -z "${seen[$url]:-}" ]]; then
+      seen["$url"]=1
+      printf '%s\n' "$url"
+    fi
+  fi
   for url in \
     "https://gh-proxy.com/https://github.com/${REPO}/${suffix}" \
     "https://github.com/${REPO}/${suffix}"; do
@@ -381,10 +405,22 @@ github_release_urls() {
 
 github_api_get() {
   local path=$1
-  local url json
-  for url in \
-    "https://gh-proxy.com/https://api.github.com/${path}" \
-    "https://api.github.com/${path}"; do
+  local url json mirror_prefix
+  local -a candidates=()
+  local -A seen=()
+  if [[ "$SAVED_GITHUB_BASE_URL" == 'https://github.com' ]]; then
+    candidates+=("https://api.github.com/${path}")
+  elif [[ "$SAVED_GITHUB_BASE_URL" == */https://github.com ]]; then
+    mirror_prefix=${SAVED_GITHUB_BASE_URL%/https://github.com}
+    candidates+=("${mirror_prefix}/https://api.github.com/${path}")
+  fi
+  candidates+=(
+    "https://gh-proxy.com/https://api.github.com/${path}"
+    "https://api.github.com/${path}"
+  )
+  for url in "${candidates[@]}"; do
+    [[ -z "${seen[$url]:-}" ]] || continue
+    seen["$url"]=1
     valid_https_url "$url" || continue
     json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 20 \
       -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$url" 2>/dev/null || true)
@@ -395,6 +431,7 @@ github_api_get() {
   done
   return 1
 }
+
 
 resolve_release() {
   local json tag candidate effective_url
@@ -509,6 +546,7 @@ check_required_files() {
 }
 
 ensure_tools
+load_network_preference
 WORK_DIR=$(mktemp -d)
 chmod 0700 "$WORK_DIR"
 resolve_release
@@ -581,7 +619,9 @@ append_csv_candidates() {
   done
 }
 
-# Probe GitHub before npm installation. The selected URL is recorded for future downloads.
+# Probe GitHub release download path before npm installation. The selected URL is saved for mcbot-update.
+GITHUB_PROBE_REPO=${MCBOT_GITHUB_REPO:-JamesHardene/minecraft-mineflayer-bot}
+GITHUB_PROBE_SUFFIX='releases/latest/download/minecraft-bot-debian.zip.sha256'
 GITHUB_MAX_LATENCY=${MCBOT_GITHUB_MAX_LATENCY:-2.5}
 [[ "$GITHUB_MAX_LATENCY" =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'MCBOT_GITHUB_MAX_LATENCY 必须是数字（单位：秒）'
 GITHUB_CANDIDATES=("https://github.com" "https://gh-proxy.com/https://github.com")
@@ -598,7 +638,9 @@ github_best_mirror_url=''
 github_best_mirror_time=''
 for candidate in "${GITHUB_CANDIDATES[@]}"; do
   valid_https_url "$candidate" || { warn "忽略无效的 GitHub 候选：$candidate"; continue; }
-  result=$(probe_url "$candidate" || true)
+  probe_target="${candidate}/${GITHUB_PROBE_REPO}/${GITHUB_PROBE_SUFFIX}"
+  result=$(probe_url "$probe_target" || true)
+
   if [[ -n "$result" ]]; then
     time_value=${result%% *}
     code_value=${result#* }
