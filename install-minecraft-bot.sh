@@ -41,7 +41,7 @@ usage() {
   --username NAME         机器人账号名或 Microsoft 账号
   --auth MODE             microsoft 或 offline，默认 offline
   --offline               --auth offline 的快捷写法
-  --version VERSION       Mineflayer 协议版本；省略时自动探测，使用 auto 清除固定版本
+  --version VERSION       Mineflayer 协议版本，默认 26.1；使用 auto 启用自动探测
   --password PASSWORD     入服后发送 /l PASSWORD；仅保存到受限配置文件
   --server-name NAME      状态面板显示的服务器名称
   --no-start              安装并启用开机自启，但不立即启动服务
@@ -134,7 +134,7 @@ if [[ "$AUTH_ARG_SET" -eq 1 ]]; then
   [[ "$AUTH_ARG" == 'offline' || "$AUTH_ARG" == 'microsoft' ]] || die '--auth/--offline 只能是 offline 或 microsoft'
 fi
 if [[ "$VERSION_ARG_SET" -eq 1 && "${VERSION_ARG,,}" == 'auto' ]]; then
-  VERSION_ARG=''
+  VERSION_ARG='auto'
 fi
 if [[ "$PASSWORD_ARG_SET" -eq 1 ]]; then
   [[ -n "$PASSWORD_ARG" ]] || die '--password 不能为空'
@@ -568,9 +568,10 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
   elif [[ "${MC_VERSION+x}" == x ]]; then
     VERSION_VALUE=$MC_VERSION
   else
-    VERSION_VALUE=''
+    VERSION_VALUE='26.1'
   fi
-  [[ "${VERSION_VALUE,,}" == 'auto' ]] && VERSION_VALUE=''
+  [[ -z "$VERSION_VALUE" ]] && VERSION_VALUE='26.1'
+  [[ "${VERSION_VALUE,,}" == 'auto' ]] && VERSION_VALUE='auto'
   if [[ "$PASSWORD_ARG_SET" -eq 1 ]]; then
     PASSWORD_VALUE=$PASSWORD_ARG
   elif [[ "${MC_LOGIN_PASSWORD+x}" == x ]]; then
@@ -652,11 +653,12 @@ else
   fi
   if [[ "$VERSION_ARG_SET" -eq 1 ]]; then
     validate_single_line "$VERSION_ARG"
+    [[ -z "$VERSION_ARG" ]] && VERSION_ARG='26.1'
     update_env_key "$CONFIG_FILE" MC_VERSION "$VERSION_ARG"
-    if [[ -n "$VERSION_ARG" ]]; then
-      info "已按明确参数更新 MC_VERSION"
+    if [[ "$VERSION_ARG" == 'auto' ]]; then
+      info '已设置 MC_VERSION=auto，启动时将自动探测协议版本'
     else
-      info '已清除 MC_VERSION，启动时将自动探测协议版本'
+      info "已按明确参数更新 MC_VERSION=$VERSION_ARG"
     fi
   fi
   if [[ "$PASSWORD_ARG_SET" -eq 1 ]]; then

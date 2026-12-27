@@ -57,7 +57,10 @@ function validate(values) {
   values.MC_AUTH = String(values.MC_AUTH || 'offline').toLowerCase();
   if (!['offline', 'microsoft'].includes(values.MC_AUTH)) fail('MC_AUTH must be offline or microsoft');
   validateSingleLine('MC_VERSION', values.MC_VERSION || '');
-  if (String(values.MC_VERSION).toLowerCase() === 'auto') values.MC_VERSION = '';
+  const normalizedVersion = String(values.MC_VERSION || '').trim();
+  values.MC_VERSION = !normalizedVersion
+    ? '26.1'
+    : (normalizedVersion.toLowerCase() === 'auto' ? 'auto' : normalizedVersion);
   values.MC_LOGIN_DELAY_SECONDS = integer('MC_LOGIN_DELAY_SECONDS', values.MC_LOGIN_DELAY_SECONDS || '3', 0, 60);
   values.MC_RECONNECT_INITIAL_SECONDS = integer('MC_RECONNECT_INITIAL_SECONDS', values.MC_RECONNECT_INITIAL_SECONDS || '5', 1, 3600);
   values.MC_RECONNECT_MAX_SECONDS = integer('MC_RECONNECT_MAX_SECONDS', values.MC_RECONNECT_MAX_SECONDS || '300', 5, 86400);

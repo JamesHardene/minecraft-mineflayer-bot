@@ -513,7 +513,7 @@ const BASIC_CONFIG_FIELDS = [
   { key: 'MC_PORT', label: '服务器端口', fallback: '25565' },
   { key: 'MC_USERNAME', label: '机器人用户名' },
   { key: 'MC_AUTH', label: '认证模式 (offline/microsoft)', fallback: 'offline', normalize: (v) => v.toLowerCase() },
-  { key: 'MC_VERSION', label: '协议版本 (auto 自动探测)', display: (v) => v || 'auto' },
+  { key: 'MC_VERSION', label: '协议版本 (默认 26.1，auto 自动探测)', fallback: '26.1', display: (v) => v || '26.1' },
   { key: 'MC_SERVER_NAME', label: '服务器名称' },
   { key: 'MC_LOGIN_PASSWORD', label: '插件登录密码', secret: true }
 ];

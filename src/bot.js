@@ -192,7 +192,7 @@ const config = {
   port: integerEnv('MC_PORT', 25565, 1, 65535),
   username: required('MC_USERNAME'),
   auth: (process.env.MC_AUTH || 'offline').trim().toLowerCase(),
-  version: configuredVersion.toLowerCase() === 'auto' || !configuredVersion ? false : configuredVersion,
+  version: configuredVersion.toLowerCase() === 'auto' ? false : (configuredVersion || '26.1'),
   serverName: (process.env.MC_SERVER_NAME || process.env.MC_HOST || '').trim(),
   reconnectInitialMs: secondsEnv('MC_RECONNECT_INITIAL_SECONDS', 5, 1, 3600),
   reconnectMaxMs: secondsEnv('MC_RECONNECT_MAX_SECONDS', 300, 5, 86400),
@@ -202,8 +202,6 @@ const config = {
   antiAfkIntervalMs: secondsEnv('MC_ANTIAFK_INTERVAL_SECONDS', 45, 10, 3600),
   physicsEnabled: booleanEnv('MC_PHYSICS_ENABLED', false),
   profilesFolder: process.env.MC_PROFILES_FOLDER || path.join(dataDir, 'auth'),
-
-
   controlMaxText: integerEnv('MCBOT_CONTROL_MAX_TEXT', 256, 32, 4096),
   loginPassword: validateLoginPassword(configuredPassword),
   loginDelayMs: secondsEnv('MC_LOGIN_DELAY_SECONDS', 3, 0, 60),

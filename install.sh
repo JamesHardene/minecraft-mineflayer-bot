@@ -256,7 +256,7 @@ main() {
   prompt_value MC_PORT 'Minecraft 服务器端口' '25565'
   prompt_value MC_USERNAME '机器人用户名或 Microsoft 账号' ''
   prompt_value MC_AUTH '认证模式（offline/microsoft）' 'offline'
-  prompt_value MC_VERSION '协议版本（留空自动探测）' ''
+  prompt_value MC_VERSION '协议版本（默认 26.1，输入 auto 自动探测）' '26.1'
   prompt_value MC_SERVER_NAME '服务器名称' "$MC_HOST"
   prompt_password
 
@@ -269,7 +269,8 @@ main() {
   [[ "$MC_PORT" =~ ^[0-9]+$ && "$MC_PORT" -ge 1 && "$MC_PORT" -le 65535 ]] || die '端口必须是 1 到 65535 的整数'
   MC_AUTH=${MC_AUTH,,}
   [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
-  [[ "$MC_VERSION" == 'auto' ]] && MC_VERSION=''
+  validate_single_line MC_VERSION "$MC_VERSION"
+  [[ "${MC_VERSION,,}" == 'auto' ]] && MC_VERSION='auto'
 
   WORK_DIR=$(mktemp -d)
   chmod 0700 "$WORK_DIR"

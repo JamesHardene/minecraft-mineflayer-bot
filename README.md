@@ -1,6 +1,6 @@
 # Debian Mineflayer 挂机机器人
 
-这是一个由 `systemd` 管理的 Mineflayer Minecraft 机器人。机器人进程不依赖 SSH 会话，SSH 断开后仍会继续运行；启用服务后，Debian 开机也会自动启动。状态查看使用纯终端命令 `mcbot`，不需要桌面或浏览器。当前部署基线为 Mineflayer `4.39.0` 和 Node.js 24 LTS（最低 Node.js 22）；未指定 `MC_VERSION` 时由 Mineflayer 自动探测协议版本。
+这是一个由 `systemd` 管理的 Mineflayer Minecraft 机器人。机器人进程不依赖 SSH 会话，SSH 断开后仍会继续运行；启用服务后，Debian 开机也会自动启动。状态查看使用纯终端命令 `mcbot`，不需要桌面或浏览器。当前部署基线为 Mineflayer `4.39.0` 和 Node.js 24 LTS（最低 Node.js 22）；默认协议版本 `MC_VERSION=26.1`（设为 `auto` 时由 Mineflayer 自动探测协议版本）。
 
 ## 一键引导安装
 
@@ -145,7 +145,7 @@ sudo ./install-minecraft-bot.sh \
   --password '你的服务器登录密码'
 ```
 
-机器人在每次成功进入世界（`spawn`）后默认等待约 3 秒，然后发送 `/l 密码`。断线重连后会再次发送一次。该密码是服务器插件密码，不是 Microsoft 账号密码；只有服务器确实使用 `/l` 登录命令时才配置。Mineflayer 未指定 `MC_VERSION` 时会自动探测服务器协议；如果目标服务器需要固定协议，可在安装时传入 `--version 1.21.1`（或其他受支持版本），也可以写入 `MC_VERSION`。可在真实配置中调整 `MC_LOGIN_DELAY_SECONDS` 和 `MC_LOGIN_COMMAND`。
+机器人在每次成功进入世界（`spawn`）后默认等待约 3 秒，然后发送 `/l 密码`。断线重连后会再次发送一次。该密码是服务器插件密码，不是 Microsoft 账号密码；只有服务器确实使用 `/l` 登录命令时才配置。默认协议版本为 `MC_VERSION=26.1`；如果目标服务器需要其他固定协议，可在安装时传入 `--version 1.21.1`（或其他受支持版本），或设为 `--version auto` 启用自动探测。可在真实配置中调整 `MC_LOGIN_DELAY_SECONDS` 和 `MC_LOGIN_COMMAND`。
 
 安装器会将密码写入 `/etc/minecraft-bot/minecraft-bot.env`，权限为 `root:minecraft-bot`、`0640`，通过 systemd 环境变量注入服务，不会写入 `ExecStart`、状态 JSON 或应用日志。注意：`--password '...'` 仍可能出现在 shell history、进程列表或审计记录中；更适合生产环境的方式是用 `sudoedit /etc/minecraft-bot/minecraft-bot.env` 直接维护 `MC_LOGIN_PASSWORD="你的密码"`，或在受控环境中通过 `MC_LOGIN_PASSWORD='你的密码'` 传给安装器；并避免公开该文件、认证缓存和日志。修改环境文件后执行 `sudo systemctl restart minecraft-bot.service` 即可生效。
 
@@ -356,14 +356,16 @@ sudo systemctl restart minecraft-bot.service
 
 ### 协议版本迁移
 
-新安装默认不写入 `MC_VERSION`，由 Mineflayer 自动探测。已有安装如果仍保存旧的固定版本，可使用：
+新安装默认写入 `MC_VERSION="26.1"`。如果需要切换协议版本或改回自动探测，可使用：
 
 ```bash
+sudo ./install-minecraft-bot.sh --no-start --version 26.1
+# 或启用自动探测：
 sudo ./install-minecraft-bot.sh --no-start --version auto
 sudo systemctl restart minecraft-bot.service
 ```
 
-`--version auto` 会把 `MC_VERSION` 清空；也可以手动编辑配置文件，将其写成 `MC_VERSION=""`。如果服务器需要固定协议，再传入具体版本，例如 `--version 1.21.1`。
+`--version auto` 会将配置设为 `MC_VERSION="auto"`，启动时由 Mineflayer 自动探测协议版本；也可以直接传入其他受支持版本，例如 `--version 1.21.11`。
 
 ### 卸载
 
@@ -387,5 +389,5 @@ sudo groupdel minecraft-bot 2>/dev/null || true
 - systemd、apt、curl 和可用的 HTTPS 出站网络。
 - Node.js 22 或更高版本，推荐 Node.js 24 LTS。脚本会在 Node.js 缺失、版本低于 24 LTS 或 npm 缺失时配置 NodeSource 的签名软件源并安装 Node.js 24 LTS；不会使用 Node.js 20 安装 Mineflayer 4.39.0。
 - Mineflayer 当前固定为 `4.39.0`，其运行要求为 Node.js `>=22`。部署包包含 `package-lock.json`，安装器会在 npm 安装后验证实际加载版本和依赖树。
-- 未设置 `MC_VERSION` 时由 Mineflayer 自动探测服务器协议；如果目标服务器需要固定协议，可通过 `--version` 或 `MC_VERSION` 指定。
+- 默认协议版本为 `MC_VERSION=26.1`；可通过 `--version` 或 `MC_VERSION` 指定其他受支持版本，或设为 `auto` 启用自动探测。
 - 能够从选择的 npm registry 下载 Mineflayer 及其依赖。
