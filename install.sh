@@ -5,6 +5,7 @@ umask 077
 REPO=${MCBOT_GITHUB_REPO:-JamesHardene/minecraft-mineflayer-bot}
 RELEASE_TAG=${MCBOT_RELEASE_TAG:-latest}
 RELEASE_SHA256=${MCBOT_RELEASE_SHA256:-}
+CONFIG_FILE=/etc/minecraft-bot/minecraft-bot.env
 ASSET_NAME=minecraft-bot-debian.zip
 WORK_DIR=''
 
@@ -121,25 +122,42 @@ github_release_urls() {
       fi
     done
   fi
-  url="https://github.com/${REPO}/${suffix}"
-  if [[ -z "${seen[$url]:-}" ]]; then
-    seen["$url"]=1
-    printf '%s\n' "$url"
-  fi
+  for url in \
+    "https://gh-proxy.com/https://github.com/${REPO}/${suffix}" \
+    "https://github.com/${REPO}/${suffix}"; do
+    if [[ -z "${seen[$url]:-}" ]]; then
+      seen["$url"]=1
+      printf '%s\n' "$url"
+    fi
+  done
+}
+
+github_api_get() {
+  local path=$1
+  local url json
+  for url in \
+    "https://gh-proxy.com/https://api.github.com/${path}" \
+    "https://api.github.com/${path}"; do
+    valid_https_url "$url" || continue
+    json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 20 \
+      -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$url" 2>/dev/null || true)
+    if [[ -n "$json" ]]; then
+      printf '%s' "$json"
+      return 0
+    fi
+  done
+  return 1
 }
 
 resolve_release() {
-  local api_url json tag candidate effective_url
+  local json tag candidate effective_url
   if [[ "$RELEASE_TAG" != 'latest' ]]; then
     validate_single_line 'MCBOT_RELEASE_TAG' "$RELEASE_TAG"
     [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die 'MCBOT_RELEASE_TAG 格式无效'
     RELEASE_API_TAG=$RELEASE_TAG
     return
   fi
-  api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  valid_https_url "$api_url" || die 'GitHub API 地址无效'
-  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url" 2>/dev/null || true)
+  json=$(github_api_get "repos/${REPO}/releases/latest" || true)
   if [[ -n "$json" ]]; then
     tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   fi
@@ -171,13 +189,10 @@ extract_sha256() {
 }
 
 resolve_checksum_asset() {
-  local api_url json name candidate raw digest parsed
+  local json name candidate raw digest parsed
   local checksum_names=()
   [[ -n "$RELEASE_SHA256" ]] && return 0
-  api_url="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_API_TAG}"
-  valid_https_url "$api_url" || die 'GitHub Release API 地址无效'
-  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-bootstrap' "$api_url" 2>/dev/null || true)
+  json=$(github_api_get "repos/${REPO}/releases/tags/${RELEASE_API_TAG}" || true)
   if [[ -n "$json" ]]; then
     digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
       /"name"[[:space:]]*:/ { in_asset = ($0 ~ "\\\"" target "\\\"") }
@@ -252,25 +267,54 @@ check_required_files() {
 
 main() {
   ensure_tools
-  prompt_value MC_HOST 'Minecraft 服务器地址' ''
-  prompt_value MC_PORT 'Minecraft 服务器端口' '25565'
-  prompt_value MC_USERNAME '机器人用户名或 Microsoft 账号' ''
-  prompt_value MC_AUTH '认证模式（offline/microsoft）' 'offline'
-  prompt_value MC_VERSION '协议版本（默认 26.1，输入 auto 自动探测）' '26.1'
-  prompt_value MC_SERVER_NAME '服务器名称' "$MC_HOST"
-  prompt_password
+  local upgrade_mode=0
+  local args=()
+  if [[ -f "$CONFIG_FILE" && "${MCBOT_RECONFIGURE:-0}" != '1' ]] && grep -Eq '^MC_HOST=' "$CONFIG_FILE" && grep -Eq '^MC_USERNAME=' "$CONFIG_FILE"; then
+    upgrade_mode=1
+    info "检测到已有配置文件 $CONFIG_FILE，跳过交互配置并保留原配置进行更新（如需重新配置请设置 MCBOT_RECONFIGURE=1）"
+    if [[ -n "${MC_HOST:-}" ]]; then validate_single_line MC_HOST "$MC_HOST"; args+=(--host "$MC_HOST"); fi
+    if [[ -n "${MC_PORT:-}" ]]; then
+      validate_single_line MC_PORT "$MC_PORT"
+      [[ "$MC_PORT" =~ ^[0-9]+$ && "$MC_PORT" -ge 1 && "$MC_PORT" -le 65535 ]] || die '端口必须是 1 到 65535 的整数'
+      args+=(--port "$MC_PORT")
+    fi
+    if [[ -n "${MC_USERNAME:-}" ]]; then validate_single_line MC_USERNAME "$MC_USERNAME"; args+=(--username "$MC_USERNAME"); fi
+    if [[ -n "${MC_AUTH:-}" ]]; then
+      MC_AUTH=${MC_AUTH,,}
+      [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
+      args+=(--auth "$MC_AUTH")
+    fi
+    if [[ -n "${MC_VERSION:-}" ]]; then
+      validate_single_line MC_VERSION "$MC_VERSION"
+      [[ "${MC_VERSION,,}" == 'auto' ]] && MC_VERSION='auto'
+      args+=(--version "$MC_VERSION")
+    fi
+    if [[ -n "${MC_SERVER_NAME:-}" ]]; then validate_single_line MC_SERVER_NAME "$MC_SERVER_NAME"; args+=(--server-name "$MC_SERVER_NAME"); fi
+    if [[ -n "${MC_LOGIN_PASSWORD:-}" ]]; then validate_password "$MC_LOGIN_PASSWORD"; fi
+  else
+    prompt_value MC_HOST 'Minecraft 服务器地址' ''
+    prompt_value MC_PORT 'Minecraft 服务器端口' '25565'
+    prompt_value MC_USERNAME '机器人用户名或 Microsoft 账号' ''
+    prompt_value MC_AUTH '认证模式（offline/microsoft）' 'offline'
+    prompt_value MC_VERSION '协议版本（默认 26.1，输入 auto 自动探测）' '26.1'
+    prompt_value MC_SERVER_NAME '服务器名称' "$MC_HOST"
+    prompt_password
 
-  validate_single_line MC_HOST "$MC_HOST"
-  validate_single_line MC_USERNAME "$MC_USERNAME"
-  validate_single_line MC_AUTH "$MC_AUTH"
-  validate_single_line MC_PORT "$MC_PORT"
-  validate_single_line MC_SERVER_NAME "$MC_SERVER_NAME"
-  validate_password "$MC_LOGIN_PASSWORD"
-  [[ "$MC_PORT" =~ ^[0-9]+$ && "$MC_PORT" -ge 1 && "$MC_PORT" -le 65535 ]] || die '端口必须是 1 到 65535 的整数'
-  MC_AUTH=${MC_AUTH,,}
-  [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
-  validate_single_line MC_VERSION "$MC_VERSION"
-  [[ "${MC_VERSION,,}" == 'auto' ]] && MC_VERSION='auto'
+    validate_single_line MC_HOST "$MC_HOST"
+    validate_single_line MC_USERNAME "$MC_USERNAME"
+    validate_single_line MC_AUTH "$MC_AUTH"
+    validate_single_line MC_PORT "$MC_PORT"
+    validate_single_line MC_SERVER_NAME "$MC_SERVER_NAME"
+    validate_password "$MC_LOGIN_PASSWORD"
+    [[ "$MC_PORT" =~ ^[0-9]+$ && "$MC_PORT" -ge 1 && "$MC_PORT" -le 65535 ]] || die '端口必须是 1 到 65535 的整数'
+    MC_AUTH=${MC_AUTH,,}
+    [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
+    validate_single_line MC_VERSION "$MC_VERSION"
+    [[ "${MC_VERSION,,}" == 'auto' ]] && MC_VERSION='auto'
+
+    args=(--host "$MC_HOST" --port "$MC_PORT" --username "$MC_USERNAME" --auth "$MC_AUTH" --server-name "$MC_SERVER_NAME")
+    [[ -n "$MC_VERSION" ]] && args+=(--version "$MC_VERSION")
+  fi
 
   WORK_DIR=$(mktemp -d)
   chmod 0700 "$WORK_DIR"
@@ -284,11 +328,13 @@ main() {
   check_required_files
   chmod +x "$WORK_DIR/minecraft-bot/install-minecraft-bot.sh"
 
-  local args=(--host "$MC_HOST" --port "$MC_PORT" --username "$MC_USERNAME" --auth "$MC_AUTH" --server-name "$MC_SERVER_NAME")
-  [[ -n "$MC_VERSION" ]] && args+=(--version "$MC_VERSION")
   if [[ "${MCBOT_NO_START:-0}" == '1' ]]; then args+=(--no-start); fi
-  info '开始调用正式安装器'
-  if [[ -n "$MC_LOGIN_PASSWORD" ]]; then
+  if [[ "$upgrade_mode" -eq 1 ]]; then
+    info '开始调用正式安装器执行原地更新'
+  else
+    info '开始调用正式安装器'
+  fi
+  if [[ -n "${MC_LOGIN_PASSWORD:-}" ]]; then
     MC_LOGIN_PASSWORD="$MC_LOGIN_PASSWORD" "$WORK_DIR/minecraft-bot/install-minecraft-bot.sh" "${args[@]}"
   else
     "$WORK_DIR/minecraft-bot/install-minecraft-bot.sh" "${args[@]}"

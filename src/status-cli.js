@@ -663,19 +663,24 @@ function compareSemver(a, b) {
 }
 
 async function fetchLatestReleaseTag() {
-  const apiUrl = `https://api.github.com/repos/${githubRepo}/releases/latest`;
-  try {
-    const res = await fetch(apiUrl, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'minecraft-bot-cli' },
-      signal: AbortSignal.timeout(10000)
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && typeof data.tag_name === 'string' && data.tag_name.trim()) {
-        return normalizeVersionTag(data.tag_name);
+  const apiUrls = [
+    `https://gh-proxy.com/https://api.github.com/repos/${githubRepo}/releases/latest`,
+    `https://api.github.com/repos/${githubRepo}/releases/latest`
+  ];
+  for (const apiUrl of apiUrls) {
+    try {
+      const res = await fetch(apiUrl, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'minecraft-bot-cli' },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data.tag_name === 'string' && data.tag_name.trim()) {
+          return normalizeVersionTag(data.tag_name);
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
   const res = await fetch(`https://github.com/${githubRepo}/releases/latest`, {
     redirect: 'follow',
     headers: { 'User-Agent': 'minecraft-bot-cli' },

@@ -369,23 +369,41 @@ github_release_urls() {
       fi
     done
   fi
-  url="https://github.com/${REPO}/${suffix}"
-  if [[ -z "${seen[$url]:-}" ]]; then
-    seen["$url"]=1
-    printf '%s\n' "$url"
-  fi
+  for url in \
+    "https://gh-proxy.com/https://github.com/${REPO}/${suffix}" \
+    "https://github.com/${REPO}/${suffix}"; do
+    if [[ -z "${seen[$url]:-}" ]]; then
+      seen["$url"]=1
+      printf '%s\n' "$url"
+    fi
+  done
+}
+
+github_api_get() {
+  local path=$1
+  local url json
+  for url in \
+    "https://gh-proxy.com/https://api.github.com/${path}" \
+    "https://api.github.com/${path}"; do
+    valid_https_url "$url" || continue
+    json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 20 \
+      -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$url" 2>/dev/null || true)
+    if [[ -n "$json" ]]; then
+      printf '%s' "$json"
+      return 0
+    fi
+  done
+  return 1
 }
 
 resolve_release() {
-  local api_url json tag candidate effective_url
+  local json tag candidate effective_url
   if [[ "$RELEASE_TAG" != 'latest' ]]; then
     [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die 'MCBOT_RELEASE_TAG 格式无效'
     RELEASE_API_TAG=$RELEASE_TAG
     return
   fi
-  api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$api_url" 2>/dev/null || true)
+  json=$(github_api_get "repos/${REPO}/releases/latest" || true)
   if [[ -n "$json" ]]; then
     tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   fi
@@ -416,12 +434,10 @@ extract_sha256() {
 }
 
 resolve_checksum_asset() {
-  local api_url json name candidate raw digest parsed
+  local json name candidate raw digest parsed
   local checksum_names=()
   [[ -n "$RELEASE_SHA256" ]] && return 0
-  api_url="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_API_TAG}"
-  json=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
-    -H 'Accept: application/vnd.github+json' -H 'User-Agent: minecraft-bot-updater' "$api_url" 2>/dev/null || true)
+  json=$(github_api_get "repos/${REPO}/releases/tags/${RELEASE_API_TAG}" || true)
   if [[ -n "$json" ]]; then
     digest=$(printf '%s' "$json" | awk -v target="$ASSET_NAME" '
       /"name"[[:space:]]*:/ { in_asset = ($0 ~ "\\\"" target "\\\"") }
@@ -568,12 +584,12 @@ append_csv_candidates() {
 # Probe GitHub before npm installation. The selected URL is recorded for future downloads.
 GITHUB_MAX_LATENCY=${MCBOT_GITHUB_MAX_LATENCY:-2.5}
 [[ "$GITHUB_MAX_LATENCY" =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'MCBOT_GITHUB_MAX_LATENCY 必须是数字（单位：秒）'
-GITHUB_CANDIDATES=("https://github.com")
+GITHUB_CANDIDATES=("https://github.com" "https://gh-proxy.com/https://github.com")
 if [[ -n "${MCBOT_GITHUB_MIRRORS:-}" ]]; then
   while IFS= read -r candidate; do GITHUB_CANDIDATES+=("$candidate"); done < <(append_csv_candidates "$MCBOT_GITHUB_MIRRORS")
 fi
 
-info '检测 GitHub 连通性'
+info '检测 GitHub 直连和镜像连通性'
 github_direct_time=''
 github_direct_url='https://github.com'
 github_best_url=''
