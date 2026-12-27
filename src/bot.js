@@ -653,6 +653,9 @@ const DEBUG_INBOUND_PACKETS = new Set([
   'respawn',
   'position',
   'player_rotation',
+  'held_item_slot',
+  'chunk_batch_start',
+  'chunk_batch_finished',
   'ping',
   'keep_alive',
   'start_configuration',
@@ -663,6 +666,8 @@ const DEBUG_INBOUND_PACKETS = new Set([
   'kick_disconnect',
   'disconnect'
 ]);
+
+const VANILLA_BRAND_PAYLOAD = Buffer.concat([Buffer.from([7]), Buffer.from('vanilla', 'utf8')]);
 
 function attachClientPacketHooks(currentBot) {
   const recentPackets = [];
@@ -675,6 +680,10 @@ function attachClientPacketHooks(currentBot) {
   let movementSentInTick = false;
   let teleportAnsweredInTick = false;
   let microtaskScheduled = false;
+  let brandSentInConfig = false;
+  let settingsSentInConfig = false;
+  let skippedInitialPlaySettings = false;
+  let serverHeldSlot = 0;
 
   const recordPacket = (dir, name, params, extra = null) => {
     if (!config.debugPackets) return;
@@ -700,6 +709,25 @@ function attachClientPacketHooks(currentBot) {
 
   client.on('state', (nextState) => {
     if (nextState !== 'play') resetTickFlags();
+    if (nextState === 'configuration') {
+      brandSentInConfig = false;
+      settingsSentInConfig = false;
+      skippedInitialPlaySettings = false;
+    }
+  });
+
+  const addEarlyListener = typeof client.prependListener === 'function'
+    ? client.prependListener.bind(client)
+    : client.on.bind(client);
+
+  addEarlyListener('login', () => {
+    serverHeldSlot = 0;
+  });
+
+  addEarlyListener('held_item_slot', (packet) => {
+    if (packet && Number.isInteger(packet.slot) && packet.slot >= 0 && packet.slot < 9) {
+      serverHeldSlot = packet.slot;
+    }
   });
 
   if (config.debugPackets) {
@@ -713,12 +741,42 @@ function attachClientPacketHooks(currentBot) {
 
   client.write = (name, params) => {
     const isPlay = client.state === 'play';
+    const isConfig = client.state === 'configuration';
     const sendsTickEnd = Boolean(
       typeof currentBot.supportFeature === 'function'
       && currentBot.supportFeature('sendsClientTickEndPacket')
     );
 
-    if (isPlay) {
+    if (isConfig) {
+      resetTickFlags();
+      if (name === 'settings') {
+        if (!brandSentInConfig) {
+          brandSentInConfig = true;
+          const brandParams = { channel: 'minecraft:brand', data: VANILLA_BRAND_PAYLOAD };
+          recordPacket('C->S', 'custom_payload', brandParams);
+          originalWrite('custom_payload', brandParams);
+        }
+        settingsSentInConfig = true;
+      } else if (name === 'custom_payload' && params && params.channel === 'minecraft:brand') {
+        brandSentInConfig = true;
+      }
+    } else if (isPlay) {
+      if (name === 'custom_payload' && params && params.channel === 'minecraft:brand' && brandSentInConfig) {
+        recordPacket('C->S', name, params, { dropped: 'brand_already_sent_in_configuration' });
+        return;
+      }
+      if (name === 'settings' && settingsSentInConfig && !skippedInitialPlaySettings) {
+        skippedInitialPlaySettings = true;
+        recordPacket('C->S', name, params, { dropped: 'settings_already_sent_in_configuration' });
+        return;
+      }
+      if (name === 'held_item_slot' && params && params.slotId === serverHeldSlot) {
+        recordPacket('C->S', name, params, { dropped: 'duplicate_held_item_slot' });
+        return;
+      }
+      if (name === 'held_item_slot' && params && Number.isInteger(params.slotId)) {
+        serverHeldSlot = params.slotId;
+      }
       if (name === 'teleport_confirm') {
         awaitingTeleportPositionLook = true;
       } else if (name === 'tick_end') {
