@@ -154,6 +154,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 required_sources=(
   package.json
   package-lock.json
+  src/ai-client.js
   src/bot.js
   src/status-cli.js
   src/config-admin.js
@@ -608,7 +609,7 @@ check_required_files() {
   local file
   local files=(
     install-minecraft-bot.sh package.json package-lock.json
-    src/bot.js src/status-cli.js src/config-admin.js
+    src/ai-client.js src/bot.js src/status-cli.js src/config-admin.js
     deploy/minecraft-bot.service .env.example
   )
   for file in "${files[@]}"; do
@@ -945,14 +946,26 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     write_env_value MC_STOP_ON_KICK 'true'
     write_env_value MC_DEBUG_PACKETS 'false'
     write_env_value MC_AI_ENABLED 'false'
+    write_env_value MC_AI_PROTOCOL 'auto'
     write_env_value MC_AI_API_URL ''
     write_env_value MC_AI_MODEL 'gpt-4o-mini'
+    write_env_value MC_AI_REASONING_EFFORT ''
+    write_env_value MC_AI_SERVICE_TIER ''
     write_env_value MC_AI_REPLY_COMMAND '/m'
     write_env_value MC_AI_SYSTEM_PROMPT ''
     write_env_value MC_AI_TIMEOUT_SECONDS '20'
     write_env_value MC_AI_COOLDOWN_SECONDS '5'
+    write_env_value MC_AI_MAX_RPM '20'
+    write_env_value MC_AI_MAX_RPH '200'
+    write_env_value MC_AI_MAX_CONCURRENT '3'
+    write_env_value MC_AI_CONTEXT_ENABLED 'true'
     write_env_value MC_AI_MAX_HISTORY '6'
+    write_env_value MC_AI_HISTORY_TTL_MINUTES '30'
     write_env_value MC_AI_MAX_REPLY_LENGTH '180'
+    write_env_value MC_AI_MAX_CHUNKS '2'
+    write_env_value MC_AI_CHUNK_DELAY_MS '800'
+    write_env_value MC_AI_ALLOWLIST ''
+    write_env_value MC_AI_BLOCKLIST ''
     write_env_value MC_AI_WHISPER_REGEX ''
     write_env_value MCBOT_DATA_DIR "$DATA_DIR"
     write_env_value MCBOT_STATUS_FILE "$DATA_DIR/status.json"
@@ -1034,11 +1047,20 @@ else
   if ! grep -q '^MC_AI_ENABLED=' "$CONFIG_FILE"; then
     printf 'MC_AI_ENABLED="false"\n' >> "$CONFIG_FILE"
   fi
+  if ! grep -q '^MC_AI_PROTOCOL=' "$CONFIG_FILE"; then
+    printf 'MC_AI_PROTOCOL="auto"\n' >> "$CONFIG_FILE"
+  fi
   if ! grep -q '^MC_AI_API_URL=' "$CONFIG_FILE"; then
     printf 'MC_AI_API_URL=""\n' >> "$CONFIG_FILE"
   fi
   if ! grep -q '^MC_AI_MODEL=' "$CONFIG_FILE"; then
     printf 'MC_AI_MODEL="gpt-4o-mini"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_REASONING_EFFORT=' "$CONFIG_FILE"; then
+    printf 'MC_AI_REASONING_EFFORT=""\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_SERVICE_TIER=' "$CONFIG_FILE"; then
+    printf 'MC_AI_SERVICE_TIER=""\n' >> "$CONFIG_FILE"
   fi
   if ! grep -q '^MC_AI_REPLY_COMMAND=' "$CONFIG_FILE"; then
     printf 'MC_AI_REPLY_COMMAND="/m"\n' >> "$CONFIG_FILE"
@@ -1049,11 +1071,38 @@ else
   if ! grep -q '^MC_AI_COOLDOWN_SECONDS=' "$CONFIG_FILE"; then
     printf 'MC_AI_COOLDOWN_SECONDS="5"\n' >> "$CONFIG_FILE"
   fi
+  if ! grep -q '^MC_AI_MAX_RPM=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_RPM="20"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MAX_RPH=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_RPH="200"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MAX_CONCURRENT=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_CONCURRENT="3"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_CONTEXT_ENABLED=' "$CONFIG_FILE"; then
+    printf 'MC_AI_CONTEXT_ENABLED="true"\n' >> "$CONFIG_FILE"
+  fi
   if ! grep -q '^MC_AI_MAX_HISTORY=' "$CONFIG_FILE"; then
     printf 'MC_AI_MAX_HISTORY="6"\n' >> "$CONFIG_FILE"
   fi
+  if ! grep -q '^MC_AI_HISTORY_TTL_MINUTES=' "$CONFIG_FILE"; then
+    printf 'MC_AI_HISTORY_TTL_MINUTES="30"\n' >> "$CONFIG_FILE"
+  fi
   if ! grep -q '^MC_AI_MAX_REPLY_LENGTH=' "$CONFIG_FILE"; then
     printf 'MC_AI_MAX_REPLY_LENGTH="180"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_MAX_CHUNKS=' "$CONFIG_FILE"; then
+    printf 'MC_AI_MAX_CHUNKS="2"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_CHUNK_DELAY_MS=' "$CONFIG_FILE"; then
+    printf 'MC_AI_CHUNK_DELAY_MS="800"\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_ALLOWLIST=' "$CONFIG_FILE"; then
+    printf 'MC_AI_ALLOWLIST=""\n' >> "$CONFIG_FILE"
+  fi
+  if ! grep -q '^MC_AI_BLOCKLIST=' "$CONFIG_FILE"; then
+    printf 'MC_AI_BLOCKLIST=""\n' >> "$CONFIG_FILE"
   fi
 
   info "保留已有配置文件：$CONFIG_FILE"

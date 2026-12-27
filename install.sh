@@ -317,7 +317,7 @@ check_required_files() {
   local file
   local files=(
     install-minecraft-bot.sh package.json package-lock.json
-    src/bot.js src/status-cli.js src/config-admin.js
+    src/ai-client.js src/bot.js src/status-cli.js src/config-admin.js
     deploy/minecraft-bot.service .env.example
   )
   for file in "${files[@]}"; do

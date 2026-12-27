@@ -1,7 +1,14 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
+const {
+  AI_PROTOCOLS,
+  AI_REASONING_EFFORTS,
+  maskSecret,
+  normalizeUrlInput,
+  detectAiProvider,
+  sendAiRequest
+} = require('./ai-client');
 
 const configFile = '/etc/minecraft-bot/minecraft-bot.env';
 const serviceGroup = 'minecraft-bot';
@@ -12,9 +19,14 @@ const editableKeys = [
   'MC_RECONNECT_MAX_SECONDS', 'MC_RECONNECT_JITTER_SECONDS', 'MC_STATUS_INTERVAL_SECONDS',
   'MC_ANTIAFK', 'MC_ANTIAFK_INTERVAL_SECONDS', 'MC_PHYSICS_ENABLED',
   'MC_AUTO_RECONNECT', 'MC_STOP_ON_KICK', 'MC_DEBUG_PACKETS',
-  'MC_AI_ENABLED', 'MC_AI_API_URL', 'MC_AI_MODEL', 'MC_AI_SYSTEM_PROMPT',
-  'MC_AI_REPLY_COMMAND', 'MC_AI_TIMEOUT_SECONDS', 'MC_AI_COOLDOWN_SECONDS',
-  'MC_AI_MAX_HISTORY', 'MC_AI_MAX_REPLY_LENGTH', 'MC_AI_WHISPER_REGEX'
+  'MC_AI_ENABLED', 'MC_AI_PROTOCOL', 'MC_AI_API_URL', 'MC_AI_MODEL',
+  'MC_AI_REASONING_EFFORT', 'MC_AI_SERVICE_TIER',
+  'MC_AI_SYSTEM_PROMPT', 'MC_AI_REPLY_COMMAND',
+  'MC_AI_TIMEOUT_SECONDS', 'MC_AI_COOLDOWN_SECONDS',
+  'MC_AI_MAX_RPM', 'MC_AI_MAX_RPH', 'MC_AI_MAX_CONCURRENT',
+  'MC_AI_CONTEXT_ENABLED', 'MC_AI_MAX_HISTORY', 'MC_AI_HISTORY_TTL_MINUTES',
+  'MC_AI_MAX_REPLY_LENGTH', 'MC_AI_MAX_CHUNKS', 'MC_AI_CHUNK_DELAY_MS',
+  'MC_AI_ALLOWLIST', 'MC_AI_BLOCKLIST', 'MC_AI_WHISPER_REGEX'
 ];
 const pathKeys = new Set([
   'MCBOT_DATA_DIR', 'MCBOT_STATUS_FILE', 'MCBOT_CONTROL_SOCKET', 'MCBOT_CONTROL_MAX_TEXT',
@@ -22,6 +34,7 @@ const pathKeys = new Set([
 ]);
 
 function fail(message) { throw new Error(message); }
+
 function parseEnv(content) {
   const values = {};
   for (const raw of content.split(/\r?\n/)) {
@@ -37,22 +50,43 @@ function parseEnv(content) {
   }
   return values;
 }
+
 function quoteEnv(value) {
   return `"${String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '')}"`;
 }
+
 function validateSingleLine(name, value, required = false) {
   if (required && !String(value || '').trim()) fail(`${name} is required`);
   if (/[\r\n\u0000]/.test(String(value || ''))) fail(`${name} cannot contain newlines or NUL`);
 }
+
 function integer(name, value, minimum, maximum) {
   const number = Number(value);
-  if (!Number.isInteger(number) || number < minimum || number > maximum) fail(`${name} must be an integer between ${minimum} and ${maximum}`);
+  if (!Number.isInteger(number) || number < minimum || number > maximum) {
+    fail(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
   return String(number);
 }
+
 function boolean(name, value) {
   if (!/^(true|false|1|0|yes|no|on|off)$/i.test(String(value))) fail(`${name} must be true or false`);
   return /^(true|1|yes|on)$/i.test(String(value)) ? 'true' : 'false';
 }
+
+function normalizePlayerList(name, value) {
+  validateSingleLine(name, value || '');
+  const items = String(value || '')
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const item of items) {
+    if (!/^\.?[A-Za-z0-9_]{2,16}$/.test(item)) {
+      fail(`${name} contains invalid player name: ${item}`);
+    }
+  }
+  return Array.from(new Set(items)).join(',');
+}
+
 function validate(values) {
   validateSingleLine('MC_HOST', values.MC_HOST, true);
   validateSingleLine('MC_USERNAME', values.MC_USERNAME, true);
@@ -79,22 +113,59 @@ function validate(values) {
   const command = String(values.MC_LOGIN_COMMAND || '/l').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(command)) fail('MC_LOGIN_COMMAND must be a short slash command');
   values.MC_LOGIN_COMMAND = command;
+
   values.MC_AI_ENABLED = boolean('MC_AI_ENABLED', values.MC_AI_ENABLED === undefined ? 'false' : values.MC_AI_ENABLED);
-  const aiUrl = String(values.MC_AI_API_URL || '').trim();
-  validateSingleLine('MC_AI_API_URL', aiUrl);
-  if (aiUrl && (!/^https?:\/\//i.test(aiUrl) || /\s/.test(aiUrl))) fail('MC_AI_API_URL must be a valid http:// or https:// URL');
+  const aiProtocol = String(values.MC_AI_PROTOCOL || 'auto').trim().toLowerCase() || 'auto';
+  if (!AI_PROTOCOLS.includes(aiProtocol)) {
+    fail(`MC_AI_PROTOCOL must be one of: ${AI_PROTOCOLS.join(', ')}`);
+  }
+  values.MC_AI_PROTOCOL = aiProtocol;
+
+  const rawAiUrl = String(values.MC_AI_API_URL || '').trim();
+  validateSingleLine('MC_AI_API_URL', rawAiUrl);
+  const aiUrl = rawAiUrl ? normalizeUrlInput(rawAiUrl) : '';
+  if (aiUrl && (!/^https?:\/\//i.test(aiUrl) || /\s/.test(aiUrl))) {
+    fail('MC_AI_API_URL must be a valid http:// or https:// URL');
+  }
   values.MC_AI_API_URL = aiUrl;
+
   validateSingleLine('MC_AI_MODEL', values.MC_AI_MODEL || '');
   values.MC_AI_MODEL = String(values.MC_AI_MODEL || 'gpt-4o-mini').trim() || 'gpt-4o-mini';
+
+  const rawEffort = String(values.MC_AI_REASONING_EFFORT || '').trim().toLowerCase();
+  const normalizedEffort = rawEffort === 'auto' ? '' : rawEffort;
+  if (!AI_REASONING_EFFORTS.includes(normalizedEffort)) {
+    fail('MC_AI_REASONING_EFFORT must be empty/auto, none, minimal, low, medium, high, or xhigh');
+  }
+  values.MC_AI_REASONING_EFFORT = normalizedEffort;
+
+  const rawTier = String(values.MC_AI_SERVICE_TIER || '').trim();
+  validateSingleLine('MC_AI_SERVICE_TIER', rawTier);
+  const normalizedTier = rawTier.toLowerCase() === 'auto' ? '' : rawTier;
+  if (normalizedTier && !/^[A-Za-z0-9._-]{1,32}$/.test(normalizedTier)) {
+    fail('MC_AI_SERVICE_TIER must be 1-32 alphanumeric/._- characters (e.g. default, flex, priority)');
+  }
+  values.MC_AI_SERVICE_TIER = normalizedTier;
+
   validateSingleLine('MC_AI_SYSTEM_PROMPT', values.MC_AI_SYSTEM_PROMPT || '');
   values.MC_AI_SYSTEM_PROMPT = String(values.MC_AI_SYSTEM_PROMPT || '').trim();
   const aiReplyCmd = String(values.MC_AI_REPLY_COMMAND || '/m').trim();
   if (!/^\/[^\s\r\n\u0000]{1,63}$/.test(aiReplyCmd)) fail('MC_AI_REPLY_COMMAND must be a short slash command such as /m');
   values.MC_AI_REPLY_COMMAND = aiReplyCmd;
   values.MC_AI_TIMEOUT_SECONDS = integer('MC_AI_TIMEOUT_SECONDS', values.MC_AI_TIMEOUT_SECONDS || '20', 3, 120);
-  values.MC_AI_COOLDOWN_SECONDS = integer('MC_AI_COOLDOWN_SECONDS', values.MC_AI_COOLDOWN_SECONDS || '5', 0, 300);
-  values.MC_AI_MAX_HISTORY = integer('MC_AI_MAX_HISTORY', values.MC_AI_MAX_HISTORY || '6', 0, 20);
+  values.MC_AI_COOLDOWN_SECONDS = integer('MC_AI_COOLDOWN_SECONDS', values.MC_AI_COOLDOWN_SECONDS === undefined || values.MC_AI_COOLDOWN_SECONDS === '' ? '5' : values.MC_AI_COOLDOWN_SECONDS, 0, 300);
+  values.MC_AI_MAX_RPM = integer('MC_AI_MAX_RPM', values.MC_AI_MAX_RPM === undefined || values.MC_AI_MAX_RPM === '' ? '20' : values.MC_AI_MAX_RPM, 0, 600);
+  values.MC_AI_MAX_RPH = integer('MC_AI_MAX_RPH', values.MC_AI_MAX_RPH === undefined || values.MC_AI_MAX_RPH === '' ? '200' : values.MC_AI_MAX_RPH, 0, 10000);
+  values.MC_AI_MAX_CONCURRENT = integer('MC_AI_MAX_CONCURRENT', values.MC_AI_MAX_CONCURRENT || '3', 1, 20);
+  values.MC_AI_CONTEXT_ENABLED = boolean('MC_AI_CONTEXT_ENABLED', values.MC_AI_CONTEXT_ENABLED === undefined || values.MC_AI_CONTEXT_ENABLED === '' ? 'true' : values.MC_AI_CONTEXT_ENABLED);
+  values.MC_AI_MAX_HISTORY = integer('MC_AI_MAX_HISTORY', values.MC_AI_MAX_HISTORY === undefined || values.MC_AI_MAX_HISTORY === '' ? '6' : values.MC_AI_MAX_HISTORY, 0, 50);
+  values.MC_AI_HISTORY_TTL_MINUTES = integer('MC_AI_HISTORY_TTL_MINUTES', values.MC_AI_HISTORY_TTL_MINUTES || '30', 1, 1440);
   values.MC_AI_MAX_REPLY_LENGTH = integer('MC_AI_MAX_REPLY_LENGTH', values.MC_AI_MAX_REPLY_LENGTH || '180', 30, 240);
+  values.MC_AI_MAX_CHUNKS = integer('MC_AI_MAX_CHUNKS', values.MC_AI_MAX_CHUNKS || '2', 1, 5);
+  values.MC_AI_CHUNK_DELAY_MS = integer('MC_AI_CHUNK_DELAY_MS', values.MC_AI_CHUNK_DELAY_MS === undefined || values.MC_AI_CHUNK_DELAY_MS === '' ? '800' : values.MC_AI_CHUNK_DELAY_MS, 0, 5000);
+  values.MC_AI_ALLOWLIST = normalizePlayerList('MC_AI_ALLOWLIST', values.MC_AI_ALLOWLIST || '');
+  values.MC_AI_BLOCKLIST = normalizePlayerList('MC_AI_BLOCKLIST', values.MC_AI_BLOCKLIST || '');
+
   const aiRegex = String(values.MC_AI_WHISPER_REGEX || '').trim();
   validateSingleLine('MC_AI_WHISPER_REGEX', aiRegex);
   if (aiRegex) {
@@ -102,6 +173,7 @@ function validate(values) {
   }
   values.MC_AI_WHISPER_REGEX = aiRegex;
 }
+
 const lockStaleMs = 60000;
 
 function isLockStale() {
@@ -191,20 +263,71 @@ function writeAtomic(values, originalContent) {
     try { fs.unlinkSync(lockFile); } catch {}
   }
 }
+
 function response(values) {
   return {
     ok: true,
-    values: Object.fromEntries(editableKeys.filter((key) => key !== 'MC_LOGIN_PASSWORD' && key !== 'MC_AI_API_KEY').map((key) => [key, values[key] ?? ''])),
+    values: Object.fromEntries(
+      editableKeys
+        .filter((key) => key !== 'MC_LOGIN_PASSWORD' && key !== 'MC_AI_API_KEY')
+        .map((key) => [key, values[key] ?? ''])
+    ),
     passwordConfigured: Boolean(values.MC_LOGIN_PASSWORD),
-    aiApiKeyConfigured: Boolean(values.MC_AI_API_KEY)
+    aiApiKeyConfigured: Boolean(values.MC_AI_API_KEY),
+    aiApiKeyMasked: maskSecret(values.MC_AI_API_KEY)
   };
 }
-function main(request) {
-  if (!request || !['get', 'update'].includes(request.action)) fail('action must be get or update');
+
+function resolveRequestApiKey(request, savedValues) {
+  if (request.aiApiKeyAction === 'clear') return '';
+  if (request.aiApiKeyAction === 'set') return String(request.aiApiKey || '').trim();
+  if (typeof request.apiKey === 'string' && request.apiKey.trim()) return request.apiKey.trim();
+  return String(savedValues.MC_AI_API_KEY || '').trim();
+}
+
+async function main(request) {
+  if (!request || !['get', 'update', 'ai_probe', 'ai_test'].includes(request.action)) {
+    fail('action must be get, update, ai_probe, or ai_test');
+  }
   if (!fs.existsSync(configFile)) fail(`config file does not exist: ${configFile}`);
   const originalContent = fs.readFileSync(configFile, 'utf8');
   const values = parseEnv(originalContent);
+
   if (request.action === 'get') return response(values);
+
+  if (request.action === 'ai_probe') {
+    const apiUrl = String(request.apiUrl !== undefined ? request.apiUrl : (values.MC_AI_API_URL || '')).trim();
+    const apiKey = resolveRequestApiKey(request, values);
+    const preferredProtocol = String(request.protocol || values.MC_AI_PROTOCOL || 'auto').trim().toLowerCase();
+    const probe = await detectAiProvider({ apiUrl, apiKey, preferredProtocol, timeoutMs: 10000 });
+    return { ok: true, probe };
+  }
+
+  if (request.action === 'ai_test') {
+    const apiUrl = String(request.apiUrl !== undefined ? request.apiUrl : (values.MC_AI_API_URL || '')).trim();
+    const apiKey = resolveRequestApiKey(request, values);
+    const protocol = String(request.protocol || values.MC_AI_PROTOCOL || 'auto').trim().toLowerCase();
+    const model = String(request.model || values.MC_AI_MODEL || 'gpt-4o-mini').trim();
+    const reasoningEffort = String(request.reasoningEffort !== undefined ? request.reasoningEffort : (values.MC_AI_REASONING_EFFORT || '')).trim();
+    const serviceTier = String(request.serviceTier !== undefined ? request.serviceTier : (values.MC_AI_SERVICE_TIER || '')).trim();
+    const timeoutSec = Number(request.timeoutSeconds || values.MC_AI_TIMEOUT_SECONDS || 30);
+    const prompt = String(request.prompt || '请用一句话简短打个招呼，不超过20个字。').trim();
+    const result = await sendAiRequest({
+      apiUrl,
+      apiKey,
+      protocol,
+      model,
+      systemPrompt: '请直接简短回答，不要使用 Markdown。',
+      messages: [{ role: 'user', content: prompt }],
+      reasoningEffort,
+      serviceTier,
+      maxTokens: 160,
+      timeoutMs: Math.max(5000, Math.min(120000, (Number.isFinite(timeoutSec) ? timeoutSec : 30) * 1000)),
+      stream: true
+    });
+    return { ok: true, result };
+  }
+
   const input = request.values;
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('values must be an object');
   for (const key of Object.keys(input)) {
@@ -229,10 +352,16 @@ function main(request) {
   writeAtomic(values, originalContent);
   return response(values);
 }
+
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => { input += chunk; });
-process.stdin.on('end', () => {
-  try { process.stdout.write(`${JSON.stringify(main(JSON.parse(input || '{}')))}\n`); }
-  catch (error) { process.stdout.write(`${JSON.stringify({ ok: false, error: error.message })}\n`); process.exitCode = 1; }
+process.stdin.on('end', async () => {
+  try {
+    const out = await main(JSON.parse(input || '{}'));
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+  } catch (error) {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: error.message })}\n`);
+    process.exitCode = 1;
+  }
 });

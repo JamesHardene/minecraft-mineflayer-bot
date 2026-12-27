@@ -511,6 +511,15 @@ function readServiceState() {
   return { active: query('is-active'), enabled: query('is-enabled') };
 }
 
+const {
+  AI_PROTOCOLS,
+  AI_PROTOCOL_LABELS,
+  maskSecret,
+  normalizeUrlInput,
+  analyzeAiUrl,
+  parseIncomingWhisper
+} = require('./ai-client');
+
 const BASIC_CONFIG_FIELDS = [
   { key: 'MC_HOST', label: '服务器地址' },
   { key: 'MC_PORT', label: '服务器端口', fallback: '25565' },
@@ -533,18 +542,7 @@ const ADVANCED_CONFIG_FIELDS = [
   { key: 'MC_PHYSICS_ENABLED', label: '物理模拟 (反作弊服建议 false)', fallback: 'false' },
   { key: 'MC_AUTO_RECONNECT', label: '断线自动重连 (true/false)', fallback: 'true' },
   { key: 'MC_STOP_ON_KICK', label: '被踢后停止重试 (true/false)', fallback: 'true' },
-  { key: 'MC_DEBUG_PACKETS', label: '日志输出数据包内容 (true/false)', fallback: 'false' },
-  { key: 'MC_AI_ENABLED', label: 'AI 私信自动回复 (true/false)', fallback: 'false' },
-  { key: 'MC_AI_API_URL', label: 'AI API 地址 (OpenAI 兼容)', fallback: '' },
-  { key: 'MC_AI_API_KEY', label: 'AI API Key', secret: 'aiApiKey' },
-  { key: 'MC_AI_MODEL', label: 'AI 模型名称', fallback: 'gpt-4o-mini' },
-  { key: 'MC_AI_REPLY_COMMAND', label: 'AI 私信回复指令', fallback: '/m' },
-  { key: 'MC_AI_SYSTEM_PROMPT', label: 'AI 系统提示词', fallback: '默认 Minecraft 助手提示词' },
-  { key: 'MC_AI_COOLDOWN_SECONDS', label: 'AI 单人冷却 (秒)', fallback: '5' },
-  { key: 'MC_AI_TIMEOUT_SECONDS', label: 'AI 请求超时 (秒)', fallback: '20' },
-  { key: 'MC_AI_MAX_HISTORY', label: 'AI 上下文轮数 (0-20)', fallback: '6' },
-  { key: 'MC_AI_MAX_REPLY_LENGTH', label: 'AI 单条最大字数 (30-240)', fallback: '180' },
-  { key: 'MC_AI_WHISPER_REGEX', label: 'AI 自定义私信匹配正则 (可选)', fallback: '' }
+  { key: 'MC_DEBUG_PACKETS', label: '日志输出数据包内容 (true/false)', fallback: 'false' }
 ];
 
 async function editConfigMenu() {
@@ -552,15 +550,11 @@ async function editConfigMenu() {
   const original = { ...current.values };
   const draft = { ...current.values };
   const secretState = {
-    password: { configured: Boolean(current.passwordConfigured), action: undefined, value: '' },
-    aiApiKey: { configured: Boolean(current.aiApiKeyConfigured), action: undefined, value: '' }
+    password: { configured: Boolean(current.passwordConfigured), action: undefined, value: '' }
   };
   const allFields = [...BASIC_CONFIG_FIELDS, ...ADVANCED_CONFIG_FIELDS];
   const isFieldModified = (field) => {
-    if (field.secret) {
-      const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
-      return Boolean(secretState[sKey].action);
-    }
+    if (field.secret) return Boolean(secretState.password.action);
     return String(draft[field.key] ?? '') !== String(original[field.key] ?? '');
   };
   let showAdvanced = false;
@@ -574,8 +568,7 @@ async function editConfigMenu() {
       const modified = isFieldModified(field);
       let shown;
       if (field.secret) {
-        const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
-        const s = secretState[sKey];
+        const s = secretState.password;
         if (s.action === 'set') shown = '已修改（待保存）';
         else if (s.action === 'clear') shown = '将清除（待保存）';
         else shown = s.configured ? '已配置' : '未配置';
@@ -587,7 +580,7 @@ async function editConfigMenu() {
       const line = ` ${indexText}. ${field.label}：${shown}`;
       process.stdout.write(`${modified ? paint('1;33', line) : line}\n`);
     });
-    const advHint = showAdvanced ? 'a 收起高级/AI项' : 'a 展开高级/AI项';
+    const advHint = showAdvanced ? 'a 收起高级项' : 'a 展开高级项';
     process.stdout.write(`  ${paint('90', `[编号修改 | ${advHint} | s 保存并重启 | 0 取消返回]`)}\n`);
 
     let input;
@@ -615,10 +608,6 @@ async function editConfigMenu() {
         request.passwordAction = secretState.password.action;
         if (secretState.password.action === 'set') request.password = secretState.password.value;
       }
-      if (secretState.aiApiKey.action) {
-        request.aiApiKeyAction = secretState.aiApiKey.action;
-        if (secretState.aiApiKey.action === 'set') request.aiApiKey = secretState.aiApiKey.value;
-      }
       const result = configAdminRequest(request);
       process.stdout.write('配置已保存，正在重启服务...\n');
       try {
@@ -638,12 +627,8 @@ async function editConfigMenu() {
     const field = fields[index - 1];
     try {
       if (field.secret) {
-        const sKey = field.secret === 'aiApiKey' ? 'aiApiKey' : 'password';
-        const s = secretState[sKey];
-        const promptText = sKey === 'aiApiKey'
-          ? '新 AI API Key（回车保留，输入 CLEAR 清除）：'
-          : '新插件密码（回车保留，输入 CLEAR 清除）：';
-        const val = await promptSecret(promptText);
+        const s = secretState.password;
+        const val = await promptSecret('新插件密码（回车保留，输入 CLEAR 清除）：');
         if (val === 'CLEAR') {
           s.action = 'clear';
           s.value = '';
@@ -663,6 +648,548 @@ async function editConfigMenu() {
     } catch (error) {
       if (error.cancelled) process.stdout.write('已取消该项修改。\n');
       else throw error;
+    }
+  }
+}
+
+const AI_EFFORT_OPTIONS = [
+  { value: '', label: '自动 / 不传（默认）' },
+  { value: 'none', label: 'none（关闭思考）' },
+  { value: 'minimal', label: 'minimal（极低）' },
+  { value: 'low', label: 'low（低）' },
+  { value: 'medium', label: 'medium（中）' },
+  { value: 'high', label: 'high（高）' },
+  { value: 'xhigh', label: 'xhigh（极高）' }
+];
+
+const AI_TIER_OPTIONS = [
+  { value: '', label: '自动 / 不传（默认）' },
+  { value: 'default', label: 'default（正常）' },
+  { value: 'flex', label: 'flex（低价慢速）' },
+  { value: 'priority', label: 'priority（fast / 优先高速）' },
+  { value: '__custom__', label: '自定义值（如 ultra_fast / fast / scale）' }
+];
+
+const AI_CONFIG_FIELDS = [
+  { key: 'MC_AI_ENABLED', label: 'AI 私信自动回复开关', fallback: 'false', kind: 'bool' },
+  { key: 'MC_AI_PROTOCOL', label: 'API 协议类型', fallback: 'auto', kind: 'protocol', display: (v) => AI_PROTOCOL_LABELS[v || 'auto'] || v },
+  { key: 'MC_AI_API_URL', label: 'API 地址（支持域名 / /v1 / 完整端点）', fallback: '' },
+  { key: 'MC_AI_API_KEY', label: 'API Key', secret: 'aiApiKey' },
+  { key: 'MC_AI_MODEL', label: '模型名称', fallback: 'gpt-4o-mini', kind: 'model' },
+  { key: 'MC_AI_REASONING_EFFORT', label: '思考强度', fallback: '', kind: 'effort', display: (v) => v || '自动（不传）' },
+  { key: 'MC_AI_SERVICE_TIER', label: 'OpenAI 速度档位 (service_tier)', fallback: '', kind: 'tier', display: (v) => v || '自动（不传）' },
+  { key: 'MC_AI_CONTEXT_ENABLED', label: '上下文记忆开关', fallback: 'true', kind: 'bool' },
+  { key: 'MC_AI_MAX_HISTORY', label: '上下文保留轮数 (0-50)', fallback: '6' },
+  { key: 'MC_AI_HISTORY_TTL_MINUTES', label: '上下文过期时间 (分钟, 1-1440)', fallback: '30' },
+  { key: 'MC_AI_COOLDOWN_SECONDS', label: '单人冷却时间 (秒, 0-300)', fallback: '5' },
+  { key: 'MC_AI_MAX_RPM', label: '全局每分钟上限 RPM (0=不限)', fallback: '20' },
+  { key: 'MC_AI_MAX_RPH', label: '全局每小时上限 RPH (0=不限)', fallback: '200' },
+  { key: 'MC_AI_MAX_CONCURRENT', label: '最大并发请求数 (1-20)', fallback: '3' },
+  { key: 'MC_AI_TIMEOUT_SECONDS', label: '请求超时 (秒, 3-120)', fallback: '20' },
+  { key: 'MC_AI_REPLY_COMMAND', label: '私信回复指令', fallback: '/m' },
+  { key: 'MC_AI_SYSTEM_PROMPT', label: '系统提示词（输入 CLEAR 恢复默认）', fallback: '默认 Minecraft 助手提示词', clearable: true },
+  { key: 'MC_AI_MAX_REPLY_LENGTH', label: '单条最大字数 (30-240)', fallback: '180' },
+  { key: 'MC_AI_MAX_CHUNKS', label: '最大分段条数 (1-5)', fallback: '2' },
+  { key: 'MC_AI_CHUNK_DELAY_MS', label: '分段发送间隔 (毫秒, 0-5000)', fallback: '800' },
+  { key: 'MC_AI_ALLOWLIST', label: '玩家白名单（逗号分隔，空=全部允许）', fallback: '', clearable: true },
+  { key: 'MC_AI_BLOCKLIST', label: '玩家黑名单（逗号分隔）', fallback: '', clearable: true },
+  { key: 'MC_AI_WHISPER_REGEX', label: '自定义私信匹配正则（可选）', fallback: '', clearable: true }
+];
+
+function buildAiAdminPayload(baseAction, draft, secretState, extra = {}) {
+  const payload = {
+    action: baseAction,
+    apiUrl: draft.MC_AI_API_URL || '',
+    protocol: draft.MC_AI_PROTOCOL || 'auto',
+    model: draft.MC_AI_MODEL || 'gpt-4o-mini',
+    reasoningEffort: draft.MC_AI_REASONING_EFFORT || '',
+    serviceTier: draft.MC_AI_SERVICE_TIER || '',
+    timeoutSeconds: Number(draft.MC_AI_TIMEOUT_SECONDS || 30),
+    ...extra
+  };
+  if (secretState.aiApiKey.action === 'set') {
+    payload.aiApiKeyAction = 'set';
+    payload.aiApiKey = secretState.aiApiKey.value;
+  } else if (secretState.aiApiKey.action === 'clear') {
+    payload.aiApiKeyAction = 'clear';
+  }
+  return payload;
+}
+
+async function pickProtocolInteractive(currentValue) {
+  process.stdout.write(`\n${paint('1;36', '选择 API 协议类型')}（当前：${AI_PROTOCOL_LABELS[currentValue || 'auto'] || currentValue}）\n`);
+  AI_PROTOCOLS.forEach((proto, idx) => {
+    process.stdout.write(`  ${idx + 1}. ${AI_PROTOCOL_LABELS[proto]}\n`);
+  });
+  const ans = await promptLine('协议编号（回车保留）：');
+  if (!ans) return currentValue;
+  const idx = Number(ans);
+  if (Number.isInteger(idx) && idx >= 1 && idx <= AI_PROTOCOLS.length) {
+    return AI_PROTOCOLS[idx - 1];
+  }
+  if (AI_PROTOCOLS.includes(ans.toLowerCase())) return ans.toLowerCase();
+  process.stdout.write('无效编号，保持原值。\n');
+  return currentValue;
+}
+
+async function pickEffortInteractive(currentValue) {
+  process.stdout.write(`\n${paint('1;36', '设置思考强度')}（当前：${currentValue || '自动/不传'}）\n`);
+  AI_EFFORT_OPTIONS.forEach((opt, idx) => {
+    process.stdout.write(`  ${idx + 1}. ${opt.label}\n`);
+  });
+  const ans = await promptLine('思考强度编号（回车保留）：');
+  if (!ans) return currentValue;
+  const idx = Number(ans);
+  if (Number.isInteger(idx) && idx >= 1 && idx <= AI_EFFORT_OPTIONS.length) {
+    return AI_EFFORT_OPTIONS[idx - 1].value;
+  }
+  const lower = ans.toLowerCase();
+  if (lower === 'auto' || lower === 'clear') return '';
+  if (AI_EFFORT_OPTIONS.some((o) => o.value === lower)) return lower;
+  process.stdout.write('无效选项，保持原值。\n');
+  return currentValue;
+}
+
+async function pickServiceTierInteractive(currentValue) {
+  process.stdout.write(`\n${paint('1;36', '设置 OpenAI 速度档位 (service_tier)')}（当前：${currentValue || '自动/不传'}）\n`);
+  AI_TIER_OPTIONS.forEach((opt, idx) => {
+    process.stdout.write(`  ${idx + 1}. ${opt.label}\n`);
+  });
+  const ans = await promptLine('速度档位编号（回车保留）：');
+  if (!ans) return currentValue;
+  const idx = Number(ans);
+  if (Number.isInteger(idx) && idx >= 1 && idx <= AI_TIER_OPTIONS.length) {
+    const picked = AI_TIER_OPTIONS[idx - 1];
+    if (picked.value === '__custom__') {
+      const custom = await promptLine('请输入自定义 service_tier 值（如 ultra_fast、fast、scale，回车取消）：');
+      return custom ? custom.trim() : currentValue;
+    }
+    return picked.value;
+  }
+  if (ans.toLowerCase() === 'auto' || ans.toLowerCase() === 'clear') return '';
+  return ans.trim();
+}
+
+async function pickModelFromList(models, currentModel) {
+  const list = Array.isArray(models) ? models : [];
+  if (list.length === 0) {
+    const manual = await promptLine(`未获取到模型列表，请手动输入模型名 [${currentModel || 'gpt-4o-mini'}]：`);
+    return manual ? manual.trim() : (currentModel || 'gpt-4o-mini');
+  }
+
+  let filtered = list;
+  let page = 0;
+  const pageSize = 20;
+  while (true) {
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (page >= totalPages) page = totalPages - 1;
+    const start = page * pageSize;
+    const slice = filtered.slice(start, start + pageSize);
+
+    process.stdout.write(`\n${paint('1;36', '选择模型')}（共 ${filtered.length} 个，第 ${page + 1}/${totalPages} 页，当前：${currentModel || '-'}）\n`);
+    slice.forEach((m, i) => {
+      const mark = m === currentModel ? paint('32', ' [当前]') : '';
+      process.stdout.write(`  ${String(start + i + 1).padStart(3, ' ')}. ${m}${mark}\n`);
+    });
+    process.stdout.write(`  ${paint('90', '[输入编号选择 | /关键词 筛选 | n 下一页 | p 上一页 | m 手动输入 | 回车保留当前]')}\n`);
+
+    const ans = await promptLine('模型> ');
+    if (ans === null || ans === '') return currentModel;
+    if (ans.toLowerCase() === 'n' && page + 1 < totalPages) { page += 1; continue; }
+    if (ans.toLowerCase() === 'p' && page > 0) { page -= 1; continue; }
+    if (ans.toLowerCase() === 'm') {
+      const manual = await promptLine(`手动输入模型名称 [${currentModel || 'gpt-4o-mini'}]：`);
+      return manual ? manual.trim() : currentModel;
+    }
+    if (ans.startsWith('/')) {
+      const kw = ans.slice(1).trim().toLowerCase();
+      filtered = kw ? list.filter((m) => m.toLowerCase().includes(kw)) : list;
+      page = 0;
+      if (filtered.length === 0) {
+        process.stdout.write('没有匹配的模型，已恢复完整列表。\n');
+        filtered = list;
+      }
+      continue;
+    }
+    const num = Number(ans);
+    if (Number.isInteger(num) && num >= 1 && num <= filtered.length) {
+      return filtered[num - 1];
+    }
+    // Allow typing model name directly
+    return ans.trim();
+  }
+}
+
+async function runAiLiveTest(draft, secretState, allowQuickRetry = true) {
+  if (!draft.MC_AI_API_URL) {
+    process.stdout.write(`${paint('33', '请先配置 API 地址后再测试。')}\n`);
+    return null;
+  }
+  while (true) {
+    process.stdout.write(`\n正在测试连通性与输出速度（模型：${draft.MC_AI_MODEL || 'gpt-4o-mini'}，协议：${draft.MC_AI_PROTOCOL || 'auto'}）...\n`);
+    try {
+      const res = configAdminRequest(buildAiAdminPayload('ai_test', draft, secretState));
+      const r = res.result;
+      const protoLabel = AI_PROTOCOL_LABELS[r.protocol] || r.protocol;
+      const tokLabel = r.outputTokens !== null
+        ? `${r.outputTokens} tok (${r.tokensPerSec} tok/s)`
+        : `约 ${Math.round(r.outputChars * 0.7)} tok (${r.tokensPerSec} tok/s 估算)`;
+
+      process.stdout.write(`${paint('1;32', '✓ 测试通过')}\n`);
+      process.stdout.write(`  命中协议：${protoLabel}${r.fallbackUsed ? paint('33', '（Responses 不可用，已自动回退 Chat）') : ''}\n`);
+      process.stdout.write(`  请求地址：${r.endpoint}\n`);
+      process.stdout.write(`  回答预览：${paint('36', r.reply)}\n`);
+      process.stdout.write(`  首字时间 (TTFT)：${r.ttftMs} ms${r.streamed ? '' : '（非流式响应）'}\n`);
+      process.stdout.write(`  整体耗时：${(r.totalMs / 1000).toFixed(2)} s\n`);
+      process.stdout.write(`  输出速度：${tokLabel} | ${r.charsPerSec} 字/s（共 ${r.outputChars} 字）\n`);
+      return r;
+    } catch (error) {
+      process.stdout.write(`${paint('31', `✗ 测试失败：${error.message}`)}\n`);
+      if (allowQuickRetry && (draft.MC_AI_REASONING_EFFORT || draft.MC_AI_SERVICE_TIER)) {
+        const retry = await promptLine('可能是该模型或中转站不支持当前思考强度/速度档位，是否清除这两个参数并立即重测？[Y/n]：');
+        if (retry !== null && (retry === '' || retry.toLowerCase() === 'y' || retry.toLowerCase() === 'yes')) {
+          draft.MC_AI_REASONING_EFFORT = '';
+          draft.MC_AI_SERVICE_TIER = '';
+          continue;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+async function runAiWizard(draft, secretState) {
+  process.stdout.write(`\n${paint('1;36', '=== AI 对话一键配置向导 ===')}\n`);
+  process.stdout.write(`${paint('90', '按 Ctrl+C 可随时取消向导；回车通常保留当前值。')}\n`);
+
+  // Step 1: API Key & API URL
+  const keyHint = secretState.aiApiKey.action === 'set'
+    ? `已修改 (${maskSecret(secretState.aiApiKey.value)})`
+    : (secretState.aiApiKey.configured ? `已配置 (${secretState.aiApiKey.masked || '***'})` : '未配置');
+  const newKey = await promptSecret(`\n[1/7] 输入 API Key（当前：${keyHint}，回车保留）：`);
+  if (newKey === 'CLEAR') {
+    secretState.aiApiKey.action = 'clear';
+    secretState.aiApiKey.value = '';
+    secretState.aiApiKey.configured = false;
+  } else if (newKey) {
+    secretState.aiApiKey.action = 'set';
+    secretState.aiApiKey.value = newKey;
+    secretState.aiApiKey.configured = true;
+  }
+
+  const rawUrl = await promptLine(`[2/7] 输入 API 地址（支持纯域名、/v1、或完整后缀）[当前：${draft.MC_AI_API_URL || '-'}]：`);
+  if (rawUrl) {
+    draft.MC_AI_API_URL = normalizeUrlInput(rawUrl);
+  }
+  if (!draft.MC_AI_API_URL) {
+    process.stdout.write(`${paint('33', '未填写 API 地址，已退出向导。')}\n`);
+    return;
+  }
+
+  // Step 2: Analyze URL & Auto-detect protocol + fetch models
+  const urlInfo = analyzeAiUrl(draft.MC_AI_API_URL);
+  const kindDesc = {
+    full: '完整接口端点',
+    v1_base: '/v1 前缀地址',
+    gemini_base: 'Gemini 接口前缀',
+    root_or_prefix: '域名或基础前缀'
+  }[urlInfo.kind] || urlInfo.kind;
+  process.stdout.write(`\n已识别地址形式：${paint('36', kindDesc)}（${draft.MC_AI_API_URL}）\n`);
+  process.stdout.write('正在使用 API Key 自动探测协议并拉取模型列表（优先 OpenAI Responses）...\n');
+
+  let probeResult = null;
+  try {
+    const res = configAdminRequest(buildAiAdminPayload('ai_probe', draft, secretState, { protocol: 'auto' }));
+    probeResult = res.probe;
+  } catch (error) {
+    process.stdout.write(`${paint('33', `自动探测异常：${error.message}`)}\n`);
+  }
+
+  let detectedModels = [];
+  if (probeResult && probeResult.ok) {
+    detectedModels = probeResult.models || [];
+    draft.MC_AI_PROTOCOL = probeResult.protocol === 'openai_responses' && urlInfo.kind !== 'full'
+      ? 'auto'
+      : probeResult.protocol;
+    process.stdout.write(`${paint('32', `✓ 探测成功：${AI_PROTOCOL_LABELS[probeResult.protocol] || probeResult.protocol}`)}（发现 ${detectedModels.length} 个模型）\n`);
+  } else {
+    process.stdout.write(`${paint('33', '未能自动拉取模型列表（部分中转站禁用 /models，不影响后续手动填模型）。')}\n`);
+    if (urlInfo.detectedProtocol) {
+      draft.MC_AI_PROTOCOL = urlInfo.detectedProtocol;
+      process.stdout.write(`已根据 URL 后缀预设协议：${AI_PROTOCOL_LABELS[draft.MC_AI_PROTOCOL]}\n`);
+    } else {
+      draft.MC_AI_PROTOCOL = 'auto';
+      process.stdout.write(`已设为默认策略：${AI_PROTOCOL_LABELS.auto}\n`);
+    }
+  }
+
+  const changeProto = await promptLine(`当前协议：${AI_PROTOCOL_LABELS[draft.MC_AI_PROTOCOL || 'auto']}，是否手动切换协议？[y/N]：`);
+  if (changeProto && ['y', 'yes'].includes(changeProto.toLowerCase())) {
+    draft.MC_AI_PROTOCOL = await pickProtocolInteractive(draft.MC_AI_PROTOCOL || 'auto');
+  }
+
+  // Step 3: Pick model
+  process.stdout.write(`\n[3/7] 选择模型`);
+  draft.MC_AI_MODEL = await pickModelFromList(detectedModels, draft.MC_AI_MODEL || 'gpt-4o-mini');
+  process.stdout.write(`已选模型：${paint('36', draft.MC_AI_MODEL)}\n`);
+
+  // Step 4: Reasoning effort & OpenAI service tier
+  process.stdout.write(`\n[4/7] 思考强度与速度设置`);
+  draft.MC_AI_REASONING_EFFORT = await pickEffortInteractive(draft.MC_AI_REASONING_EFFORT || '');
+  const protoForTier = draft.MC_AI_PROTOCOL || 'auto';
+  if (['auto', 'openai_responses', 'openai_chat'].includes(protoForTier)) {
+    draft.MC_AI_SERVICE_TIER = await pickServiceTierInteractive(draft.MC_AI_SERVICE_TIER || '');
+  } else {
+    draft.MC_AI_SERVICE_TIER = '';
+  }
+
+  // Step 5: Live streaming test
+  process.stdout.write(`\n[5/7] 实时连通性与速度测试`);
+  const testRes = await runAiLiveTest(draft, secretState, true);
+  if (testRes && testRes.fallbackUsed === 'openai_chat' && draft.MC_AI_PROTOCOL === 'auto') {
+    const lockChat = await promptLine('该地址仅支持 Chat Completions，是否直接固定为 OpenAI Chat 以避免每次回退？[Y/n]：');
+    if (lockChat === '' || (lockChat && ['y', 'yes'].includes(lockChat.toLowerCase()))) {
+      draft.MC_AI_PROTOCOL = 'openai_chat';
+    }
+  }
+
+  // Step 6: Rate limits
+  process.stdout.write(`\n${paint('1;36', '[6/7] 速率与防刷限制')}（回车保留括号内默认值）\n`);
+  const askInt = async (label, key, fallback) => {
+    const cur = draft[key] !== undefined && draft[key] !== '' ? draft[key] : fallback;
+    const ans = await promptLine(`  ${label} [${cur}]：`);
+    if (ans !== null && ans !== '') draft[key] = ans.trim();
+  };
+  await askInt('单人冷却时间（秒，0-300）', 'MC_AI_COOLDOWN_SECONDS', '5');
+  await askInt('全局每分钟上限 RPM（0=不限）', 'MC_AI_MAX_RPM', '20');
+  await askInt('全局每小时上限 RPH（0=不限）', 'MC_AI_MAX_RPH', '200');
+  await askInt('最大并发请求数（1-20）', 'MC_AI_MAX_CONCURRENT', '3');
+  await askInt('单次请求超时（秒，3-120）', 'MC_AI_TIMEOUT_SECONDS', '20');
+
+  // Step 7: Context toggle & limit
+  process.stdout.write(`\n${paint('1;36', '[7/7] 上下文记忆与开关')}\n`);
+  const curCtx = (draft.MC_AI_CONTEXT_ENABLED || 'true') === 'true';
+  const ctxAns = await promptLine(`  是否开启多轮上下文记忆？[${curCtx ? 'Y/n' : 'y/N'}]：`);
+  if (ctxAns !== null && ctxAns !== '') {
+    draft.MC_AI_CONTEXT_ENABLED = ['y', 'yes', '1', 'true', 'on'].includes(ctxAns.toLowerCase()) ? 'true' : 'false';
+  } else {
+    draft.MC_AI_CONTEXT_ENABLED = curCtx ? 'true' : 'false';
+  }
+  if (draft.MC_AI_CONTEXT_ENABLED === 'true') {
+    await askInt('上下文保留轮数上限（1-50）', 'MC_AI_MAX_HISTORY', '6');
+    await askInt('上下文空闲过期时间（分钟，1-1440）', 'MC_AI_HISTORY_TTL_MINUTES', '30');
+  }
+
+  const enableAns = await promptLine('  是否启用 AI 私信自动回复？[Y/n]：');
+  if (enableAns === '' || (enableAns && ['y', 'yes', '1', 'true', 'on'].includes(enableAns.toLowerCase()))) {
+    draft.MC_AI_ENABLED = 'true';
+  }
+
+  process.stdout.write(`${paint('32', '\n向导已完成！请核对下方配置后输入 s 保存并重启服务。')}\n`);
+}
+
+async function testWhisperMatchInteractive(draft) {
+  const sampleDefault = '[JamesHardener -> 我] 你好';
+  const line = await promptLine(`输入一条游戏聊天记录测试私信识别（回车使用示例 "${sampleDefault}"）：`);
+  const text = line || sampleDefault;
+  const botName = draft.MC_USERNAME || '';
+  const customRe = draft.MC_AI_WHISPER_REGEX || null;
+  try {
+    const parsed = parseIncomingWhisper(text, null, botName, customRe);
+    if (parsed) {
+      process.stdout.write(`${paint('32', '✓ 识别为私信！')} 发送者=${paint('36', parsed.sender)}，内容=${paint('36', parsed.content)}\n`);
+      process.stdout.write(`  将回复指令：${draft.MC_AI_REPLY_COMMAND || '/m'} ${parsed.sender} <AI回复内容>\n`);
+    } else {
+      process.stdout.write(`${paint('33', '✗ 未命中私信规则')}（若为插件特殊格式，可配置项 23 自定义私信匹配正则）。\n`);
+    }
+  } catch (error) {
+    process.stdout.write(`${paint('31', `正则匹配出错：${error.message}`)}\n`);
+  }
+}
+
+async function aiMenu() {
+  const current = configAdminRequest({ action: 'get' });
+  const original = { ...current.values };
+  const draft = { ...current.values };
+  const secretState = {
+    aiApiKey: {
+      configured: Boolean(current.aiApiKeyConfigured),
+      masked: current.aiApiKeyMasked || '',
+      action: undefined,
+      value: ''
+    }
+  };
+  let cachedModels = [];
+
+  const isFieldModified = (field) => {
+    if (field.secret) return Boolean(secretState.aiApiKey.action);
+    return String(draft[field.key] ?? '') !== String(original[field.key] ?? '');
+  };
+
+  while (true) {
+    const dirtyCount = AI_CONFIG_FIELDS.filter(isFieldModified).length;
+    const dirty = dirtyCount > 0;
+    const enabled = (draft.MC_AI_ENABLED || 'false') === 'true';
+    const ctxOn = (draft.MC_AI_CONTEXT_ENABLED || 'true') === 'true';
+
+    process.stdout.write(`\n${paint('1;36', 'AI 私信对话设置')}  状态: ${enabled ? paint('32', '已开启') : paint('90', '未开启')}${dirty ? paint('33', `（有 ${dirtyCount} 项未保存修改）`) : ''}\n`);
+    AI_CONFIG_FIELDS.forEach((field, idx) => {
+      const modified = isFieldModified(field);
+      let shown;
+      if (field.secret) {
+        const s = secretState.aiApiKey;
+        if (s.action === 'set') shown = `已修改 (${maskSecret(s.value)}，待保存)`;
+        else if (s.action === 'clear') shown = '将清除（待保存）';
+        else shown = s.configured ? `已配置 (${s.masked || '***'})` : '未配置';
+      } else if (field.kind === 'bool') {
+        const v = (draft[field.key] || field.fallback || 'false') === 'true';
+        shown = v ? '开启 (true)' : '关闭 (false)';
+      } else {
+        const raw = draft[field.key] ?? '';
+        shown = field.display ? field.display(raw) : (raw || field.fallback || '-');
+      }
+      if ((field.key === 'MC_AI_MAX_HISTORY' || field.key === 'MC_AI_HISTORY_TTL_MINUTES') && !ctxOn) {
+        shown = `${shown} (上下文已关)`;
+      }
+      const indexText = modified ? `*${idx + 1}`.padStart(3, ' ') : String(idx + 1).padStart(3, ' ');
+      const line = ` ${indexText}. ${field.label}：${shown}`;
+      process.stdout.write(`${modified ? paint('1;33', line) : line}\n`);
+    });
+    process.stdout.write(`  ${paint('90', '[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | p 测试私信匹配 | c 清空上下文]')}\n`);
+    process.stdout.write(`  ${paint('90', '[编号单项修改 | s 保存并重启 | 0 返回主菜单]')}\n`);
+
+    let input;
+    try {
+      input = await promptLine('AI> ');
+    } catch (error) {
+      if (error.cancelled) { process.stdout.write('已退出 AI 设置。\n'); return; }
+      throw error;
+    }
+    if (input === null || input === '0' || input.toLowerCase() === 'q') {
+      if (dirty) process.stdout.write('已放弃未保存的 AI 配置修改。\n');
+      return;
+    }
+
+    const lower = input.toLowerCase();
+    try {
+      if (lower === 'w') {
+        await runAiWizard(draft, secretState);
+        continue;
+      }
+      if (lower === 't') {
+        await runAiLiveTest(draft, secretState, true);
+        continue;
+      }
+      if (lower === 'm') {
+        if (!draft.MC_AI_API_URL) {
+          process.stdout.write(`${paint('33', '请先配置 API 地址（项 3）或运行向导 w。')}\n`);
+          continue;
+        }
+        process.stdout.write('正在探测协议并拉取模型列表...\n');
+        const res = configAdminRequest(buildAiAdminPayload('ai_probe', draft, secretState));
+        cachedModels = (res.probe && res.probe.models) || [];
+        if (res.probe && res.probe.ok) {
+          process.stdout.write(`${paint('32', `✓ 拉取成功，共 ${cachedModels.length} 个模型`)}（${AI_PROTOCOL_LABELS[res.probe.protocol] || res.probe.protocol}）\n`);
+        } else {
+          process.stdout.write(`${paint('33', '未能自动拉取模型列表，将进入手动输入。')}\n`);
+        }
+        draft.MC_AI_MODEL = await pickModelFromList(cachedModels, draft.MC_AI_MODEL || 'gpt-4o-mini');
+        continue;
+      }
+      if (lower === 'p') {
+        await testWhisperMatchInteractive(draft);
+        continue;
+      }
+      if (lower === 'c') {
+        try {
+          const res = await oneShotControl('clear_ai_history', '');
+          process.stdout.write(`${paint('32', `已清空在线机器人的 AI 上下文缓存（共 ${res.cleared ?? 0} 位玩家）。`)}\n`);
+        } catch (error) {
+          process.stdout.write(`${paint('33', `清空失败（机器人可能未运行）：${error.message}`)}\n`);
+        }
+        continue;
+      }
+      if (lower === 's') {
+        if (!dirty) {
+          process.stdout.write('未作修改。\n');
+          return;
+        }
+        const request = { action: 'update', values: draft };
+        if (secretState.aiApiKey.action) {
+          request.aiApiKeyAction = secretState.aiApiKey.action;
+          if (secretState.aiApiKey.action === 'set') request.aiApiKey = secretState.aiApiKey.value;
+        }
+        const result = configAdminRequest(request);
+        process.stdout.write('AI 配置已保存，正在重启服务...\n');
+        try {
+          runSystemctl('restart');
+          process.stdout.write('服务已重启。\n');
+        } catch (error) {
+          process.stderr.write(`[mcbot] 配置已保存，但服务重启失败：${error.message}\n请执行 sudo systemctl restart ${serviceName}\n`);
+        }
+        return result;
+      }
+
+      const index = Number(input);
+      if (!Number.isInteger(index) || index < 1 || index > AI_CONFIG_FIELDS.length) {
+        process.stdout.write('无效选项。\n');
+        continue;
+      }
+      const field = AI_CONFIG_FIELDS[index - 1];
+      if (field.secret) {
+        const s = secretState.aiApiKey;
+        const val = await promptSecret('新 AI API Key（回车保留，输入 CLEAR 清除）：');
+        if (val === 'CLEAR') {
+          s.action = 'clear';
+          s.value = '';
+          s.configured = false;
+        } else if (val) {
+          s.action = 'set';
+          s.value = val;
+          s.configured = true;
+        }
+      } else if (field.kind === 'bool') {
+        const cur = (draft[field.key] || field.fallback || 'false') === 'true';
+        const next = await promptLine(`${field.label}（true/false，回车直接切换）[当前：${cur}]：`);
+        if (next === '') draft[field.key] = cur ? 'false' : 'true';
+        else if (next !== null) draft[field.key] = /^(true|1|yes|on)$/i.test(next) ? 'true' : 'false';
+      } else if (field.kind === 'protocol') {
+        draft[field.key] = await pickProtocolInteractive(draft[field.key] || 'auto');
+      } else if (field.kind === 'effort') {
+        draft[field.key] = await pickEffortInteractive(draft[field.key] || '');
+      } else if (field.kind === 'tier') {
+        draft[field.key] = await pickServiceTierInteractive(draft[field.key] || '');
+      } else if (field.kind === 'model') {
+        if (cachedModels.length > 0) {
+          draft[field.key] = await pickModelFromList(cachedModels, draft[field.key] || 'gpt-4o-mini');
+        } else {
+          const next = await promptLine(`${field.label} [${draft[field.key] || field.fallback}]（输入 m 可联网拉取列表）：`);
+          if (next && next.toLowerCase() === 'm' && draft.MC_AI_API_URL) {
+            process.stdout.write('正在拉取模型列表...\n');
+            const res = configAdminRequest(buildAiAdminPayload('ai_probe', draft, secretState));
+            cachedModels = (res.probe && res.probe.models) || [];
+            draft[field.key] = await pickModelFromList(cachedModels, draft[field.key] || 'gpt-4o-mini');
+          } else if (next) {
+            draft[field.key] = next.trim();
+          }
+        }
+      } else {
+        const cur = draft[field.key] || field.fallback || '';
+        const hint = field.clearable ? '（输入 CLEAR 清除）' : '';
+        const next = await promptLine(`${field.label}${hint} [${cur || '-'}]：`);
+        if (next !== null && next !== '') {
+          if (field.clearable && next === 'CLEAR') {
+            draft[field.key] = '';
+          } else if (field.key === 'MC_AI_API_URL') {
+            draft[field.key] = normalizeUrlInput(next);
+          } else {
+            draft[field.key] = field.normalize ? field.normalize(next) : next;
+          }
+        }
+      }
+    } catch (error) {
+      if (error.cancelled) process.stdout.write('已取消该操作。\n');
+      else process.stderr.write(`[mcbot] ${error.message}\n`);
     }
   }
 }
@@ -822,7 +1349,8 @@ async function mainMenu() {
     process.stdout.write(
       `  1. 进入对话    2. 详细状态    3. 编辑配置\n` +
       `  4. 查看日志    5. ${toggleLabel}    6. 重启服务\n` +
-      `  7. 检查更新    8. 卸载        0. 退出        ${paint('90', '(回车刷新)')}\n`
+      `  7. 检查更新    8. 卸载        9. AI 设置\n` +
+      `  0. 退出        ${paint('90', '(回车刷新)')}\n`
     );
     let choice;
     try {
@@ -847,6 +1375,7 @@ async function mainMenu() {
         process.stdout.write('服务已重启。\n');
       } else if (choice === '7') await updateMenu();
       else if (choice === '8') await uninstallMenu();
+      else if (choice === '9' || choice.toLowerCase() === 'ai') await aiMenu();
       else process.stdout.write('无效选项。\n');
     } catch (error) {
       if (!error.cancelled) process.stderr.write(`[mcbot] ${error.message}\n`);
@@ -922,6 +1451,12 @@ async function main() {
     case 'logs':
       followLogs();
       return;
+    case 'ai':
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        throw new Error('mcbot ai 需要交互式 TTY');
+      }
+      await aiMenu();
+      return;
     case 'update':
       await updateMenu();
       return;
@@ -933,8 +1468,8 @@ async function main() {
     case 'help':
     case '--help':
     case '-h':
-      process.stdout.write('用法：mcbot [once|say TEXT|command CMD|chat|start|stop|restart|logs|update|version|help]\n');
-      process.stdout.write('无参数运行会进入数字菜单；菜单 1 同时支持普通聊天和 /Minecraft 指令。\n');
+      process.stdout.write('用法：mcbot [once|say TEXT|command CMD|chat|ai|start|stop|restart|logs|update|version|help]\n');
+      process.stdout.write('无参数运行会进入数字菜单；菜单 1 支持聊天与 /指令，菜单 9（或 mcbot ai）进入独立 AI 设置。\n');
       return;
     default:
       process.stderr.write(`未知命令：${command}\n`);

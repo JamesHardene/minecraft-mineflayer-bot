@@ -19,6 +19,7 @@ jobs:
         run: |
           bash -n install.sh
           bash -n install-minecraft-bot.sh
+          node --check src/ai-client.js
           node --check src/bot.js
           node --check src/config-admin.js
           node --check src/status-cli.js
@@ -29,7 +30,7 @@ jobs:
           mkdir -p dist/minecraft-bot/deploy dist/minecraft-bot/src
           cp .env.example .gitattributes .gitignore install.sh install-minecraft-bot.sh package.json package-lock.json README.md dist/minecraft-bot/
           cp deploy/minecraft-bot.service dist/minecraft-bot/deploy/
-          cp src/bot.js src/config-admin.js src/status-cli.js dist/minecraft-bot/src/
+          cp src/ai-client.js src/bot.js src/config-admin.js src/status-cli.js dist/minecraft-bot/src/
           printf '%s\n' "${GITHUB_REF_NAME}" > dist/minecraft-bot/VERSION
           chmod +x dist/minecraft-bot/install.sh dist/minecraft-bot/install-minecraft-bot.sh
           (cd dist && zip -r -X ../minecraft-bot-debian.zip minecraft-bot)
