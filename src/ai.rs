@@ -621,6 +621,14 @@ pub struct AiResponse {
     pub endpoint: String,
     pub streamed: bool,
     pub reply: String,
+    #[serde(default)]
+    pub headers_ms: u64,
+    #[serde(default)]
+    pub first_data_ms: Option<u64>,
+    #[serde(default)]
+    pub text_events: usize,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
     pub ttft_ms: u64,
     pub total_ms: u64,
     pub output_chars: usize,
@@ -654,6 +662,7 @@ pub struct AiRequestOptions {
     pub max_tokens: u64,
     pub timeout_ms: u64,
     pub stream: bool,
+    pub preview: Option<(tokio::sync::mpsc::Sender<String>, usize)>,
     pub allow_chat_fallback: Option<bool>,
     pub tools: Option<Vec<Value>>,
     pub first_round_tool_choice: Option<String>,
@@ -1375,6 +1384,12 @@ fn append_tool_round(
     conversation
 }
 
+fn prompt_tokens(v: &Value) -> Option<u64> {
+    ["/usageMetadata/promptTokenCount", "/usage/prompt_tokens", "/usage/input_tokens",
+     "/response/usage/input_tokens", "/message/usage/input_tokens"].iter()
+        .find_map(|path| v.pointer(path).and_then(Value::as_u64))
+}
+
 async fn execute_single_request(
     opts: &AiRequestOptions,
     protocol: &str,
@@ -1404,6 +1419,7 @@ async fn execute_single_request(
         is_timeout: e.is_timeout(),
     })?;
 
+    let headers_ms = started.elapsed().as_millis() as u64;
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let err_body = response.text().await.unwrap_or_default();
@@ -1444,6 +1460,7 @@ async fn execute_single_request(
             endpoint,
             streamed: false,
             reply,
+            headers_ms, first_data_ms: None, text_events: 0, input_tokens: prompt_tokens(&data),
             ttft_ms: total_ms,
             total_ms,
             output_chars: chars,
@@ -1464,7 +1481,11 @@ async fn execute_single_request(
 
     // SSE Streaming
     let mut byte_stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::<u8>::new();
+    let mut first_data_ms = None;
+    let mut text_events = 0;
+    let mut input_tokens = None;
+    let mut preview = opts.preview.as_ref();
     let mut raw_text = String::new();
     let mut ttft_ms: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
@@ -1479,12 +1500,26 @@ async fn execute_single_request(
             return;
         }
         if let Ok(payload) = serde_json::from_str::<Value>(data_str) {
+            input_tokens = prompt_tokens(&payload).or(input_tokens);
             let (delta, toks) = extract_stream_event(protocol, &payload);
             if !delta.is_empty() {
                 if ttft_ms.is_none() {
                     ttft_ms = Some(started.elapsed().as_millis().max(1) as u64);
                 }
+                text_events += 1;
                 raw_text.push_str(&delta);
+                if let Some((tx, limit)) = preview {
+                    if raw_text.contains('<') {
+                        preview = None;
+                    } else if raw_text.len() > *limit {
+                        let clean = clean_reply_text(&raw_text);
+                        if clean.chars().nth(*limit).is_some() {
+                            let part: String = clean.chars().take(*limit).collect();
+                            let _ = tx.try_send(part.trim().to_owned());
+                            preview = None;
+                        }
+                    }
+                }
             }
             if toks.is_some() {
                 output_tokens = toks;
@@ -1500,15 +1535,19 @@ async fn execute_single_request(
             tools_unsupported: false,
             is_timeout: e.is_timeout(),
         })?;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(idx) = buffer.find('\n') {
-            let line = buffer[..idx].to_string();
-            buffer = buffer[idx + 1..].to_string();
-            handle_line(&line);
+        first_data_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+        buffer.extend_from_slice(&bytes);
+        let mut start = 0;
+        for (i, byte) in buffer.iter().enumerate() {
+            if *byte == b'\n' {
+                handle_line(&String::from_utf8_lossy(&buffer[start..i]));
+                start = i + 1;
+            }
         }
+        buffer.drain(..start);
     }
-    if !buffer.trim().is_empty() {
-        handle_line(&buffer);
+    if !buffer.is_empty() {
+        handle_line(&String::from_utf8_lossy(&buffer));
     }
 
     let total_ms = started.elapsed().as_millis().max(1) as u64;
@@ -1529,6 +1568,7 @@ async fn execute_single_request(
         endpoint,
         streamed: true,
         reply,
+        headers_ms, first_data_ms, text_events, input_tokens,
         ttft_ms: ttft,
         total_ms,
         output_chars: chars,
@@ -1693,9 +1733,13 @@ pub async fn send_ai_request<'a>(
         )
         .await
     } else {
-        execute_single_request(&opts, requested, opts.stream, base_timeout_ms, None, None, None)
-            .await
-            .map(|(r, _)| r)
+        let result = execute_single_request(&opts, requested, opts.stream, base_timeout_ms, None, None, None).await;
+        match result {
+            Err(ref e) if opts.stream && opts.preview.is_some() && matches!(e.status, Some(400 | 404 | 405 | 415 | 422 | 501)) && started.elapsed().as_millis() < base_timeout_ms as u128 => {
+                execute_single_request(&opts, requested, false, base_timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1), None, None, None).await
+            }
+            other => other,
+        }.map(|(r, _)| r)
     };
 
     match first_res {
@@ -1903,6 +1947,7 @@ pub async fn run_ai_tool_self_test(
             max_tokens: 220,
             timeout_ms,
             stream: false,
+            preview: None,
             allow_chat_fallback: Some(false),
             tools: Some(vec![mc_wiki_tool_def()]),
             first_round_tool_choice: Some("search_minecraft_wiki".into()),
@@ -2196,6 +2241,70 @@ pub fn parse_incoming_whisper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_sse_preview_before_eof_and_split_utf8() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+        let opts = AiRequestOptions {
+            api_url, api_key:"mock".into(), protocol:"gemini".into(), model:"test".into(),
+            system_prompt:String::new(), messages:vec![ChatMessage { role:"user".into(), content:"你好".into() }],
+            reasoning_effort:String::new(), service_tier:String::new(), max_tokens:100, timeout_ms:5000,
+            stream:true, preview:Some((tx,2)), allow_chat_fallback:None, tools:None,
+            first_round_tool_choice:None, downgrade_on_silent_tool_ignore:false, max_tool_rounds:0,
+        };
+        let server = tokio::spawn(async move {
+            let (mut socket,_) = listener.accept().await.unwrap();
+            let mut buf = [0;8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("streamGenerateContent"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            let line = |text:&str| format!("data: {}\r\n\r\n",json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":text}]}}],"usageMetadata":{"promptTokenCount":8}}));
+            let first = line("你好呀");
+            let (a,b) = first.as_bytes().split_at(first.find('你').unwrap()+1);
+            socket.write_all(a).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            socket.write_all(b).await.unwrap();
+            assert_eq!(rx.recv().await.unwrap(),"你好");
+            socket.write_all(line("！").as_bytes()).await.unwrap();
+        });
+        let reply = send_ai_request(opts,None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(reply.reply,"你好呀！");
+        assert_eq!(reply.text_events,2);
+        assert_eq!(reply.input_tokens,Some(8));
+    }
+
+    #[tokio::test]
+    async fn unsupported_stream_retries_with_regular_endpoint() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx,_rx) = tokio::sync::mpsc::channel(1);
+        let opts = AiRequestOptions {
+            api_url, api_key:"mock".into(), protocol:"gemini".into(), model:"test".into(),
+            system_prompt:String::new(), messages:vec![ChatMessage { role:"user".into(), content:"你好".into() }],
+            reasoning_effort:String::new(), service_tier:String::new(), max_tokens:100, timeout_ms:5000,
+            stream:true, preview:Some((tx,2)), allow_chat_fallback:None, tools:None,
+            first_round_tool_choice:None, downgrade_on_silent_tool_ignore:false, max_tool_rounds:0,
+        };
+        let server = tokio::spawn(async move {
+            for (path,status,body) in [(":streamGenerateContent","404 Not Found","{}"),
+                (":generateContent","200 OK",r#"{"candidates":[{"content":{"parts":[{"text":"正常"}]}}]}"#)] {
+                let (mut socket,_) = listener.accept().await.unwrap();
+                let mut buf = [0;8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains(path));
+                socket.write_all(format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        let reply = send_ai_request(opts,None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(reply.reply,"正常");
+        assert!(!reply.streamed);
+    }
 
     #[test]
     fn test_whisper_parsing() {

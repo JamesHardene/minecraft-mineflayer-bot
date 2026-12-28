@@ -136,6 +136,7 @@ struct AiRuntimeState {
     global_request_times: VecDeque<Instant>,
     tool_cap_cache: HashMap<String, CachedToolCapability>,
     active_requests: usize,
+    latencies: VecDeque<u64>,
 }
 
 impl AiRuntimeState {
@@ -147,6 +148,7 @@ impl AiRuntimeState {
             global_request_times: VecDeque::new(),
             tool_cap_cache: HashMap::new(),
             active_requests: 0,
+            latencies: VecDeque::new(),
         }
     }
 
@@ -214,10 +216,11 @@ struct SharedDaemon {
     redactor: Redactor,
     status: RwLock<BotStatus>,
     status_dirty: AtomicBool,
+    status_writer: tokio::sync::Mutex<()>,
     status_warn_shown: AtomicBool,
     stopping: AtomicBool,
     halted_on_kick: AtomicBool,
-    active_cmd_tx: RwLock<Option<mpsc::UnboundedSender<McCommand>>>,
+    active_cmd_tx: RwLock<Option<mpsc::Sender<McCommand>>>,
     event_broadcast: broadcast::Sender<Value>,
     ai_state: Mutex<AiRuntimeState>,
     bot_yaw_pitch: Mutex<(f32, f32)>,
@@ -235,10 +238,10 @@ impl SharedDaemon {
     }
 
     async fn flush_status(&self, force: bool) {
-        if !force && !self.status_dirty.swap(false, Ordering::AcqRel) {
+        let _writer = self.status_writer.lock().await;
+        if !self.status_dirty.swap(false, Ordering::AcqRel) && !force {
             return;
         }
-        self.status_dirty.store(false, Ordering::Relaxed);
 
         let mut st = self.status.write().await;
         st.last_update_at = Some(now_iso());
@@ -247,30 +250,35 @@ impl SharedDaemon {
 
         let path = &self.cfg.status_file;
         let tmp_path = path.with_extension(format!("{}.tmp", std::process::id()));
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let body = format!(
             "{}\n",
             serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
         );
 
-        let write_result = (|| -> Result<()> {
-            fs::write(&tmp_path, body.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
-            }
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
+        let write_result = {
+            let path = path.to_owned();
+            let tmp_path = tmp_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&tmp_path, body.as_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+                }
+                fs::rename(&tmp_path, path)?;
+                Ok(())
+            }).await.unwrap_or_else(|e| Err(e.into()))
+        };
 
         match write_result {
             Ok(()) => {
                 self.status_warn_shown.store(false, Ordering::Relaxed);
             }
             Err(e) => {
+                self.mark_dirty();
                 let _ = fs::remove_file(&tmp_path);
                 if !self.status_warn_shown.swap(true, Ordering::AcqRel) {
                     log_json(
@@ -297,8 +305,8 @@ impl SharedDaemon {
         drop(st);
         let guard = self.active_cmd_tx.read().await;
         if let Some(ref tx) = *guard {
-            tx.send(McCommand::Chat(text))
-                .map_err(|_| anyhow!("bot connection channel closed"))?;
+            tx.try_send(McCommand::Chat(text))
+                .map_err(|e| anyhow!("bot connection queue: {}", e))?;
             Ok(())
         } else {
             bail!("bot is not connected");
@@ -314,13 +322,18 @@ impl SharedDaemon {
         drop(st);
         let guard = self.active_cmd_tx.read().await;
         if let Some(ref tx) = *guard {
-            tx.send(McCommand::Command(command))
-                .map_err(|_| anyhow!("bot connection channel closed"))?;
+            tx.try_send(McCommand::Command(command))
+                .map_err(|e| anyhow!("bot connection queue: {}", e))?;
             Ok(())
         } else {
             bail!("bot is not connected");
         }
     }
+}
+
+fn reply_limit(shared: &SharedDaemon, sender: &str) -> usize {
+    let overhead = shared.cfg.ai_reply_command.chars().count() + sender.chars().count() + 2;
+    shared.cfg.ai_max_reply_length.min(250usize.saturating_sub(overhead)).max(16)
 }
 
 fn split_reply_chunks(text: &str, max_chunk_len: usize, max_chunks: usize) -> Vec<String> {
@@ -362,6 +375,7 @@ fn compute_wiki_thinking_delay_ms(lookup_count: usize) -> u64 {
 struct ThinkingNotifier {
     shared: Arc<SharedDaemon>,
     sender: String,
+    preview: mpsc::Sender<String>,
     count: AtomicUsize,
     sent: AtomicBool,
     cancelled: AtomicBool,
@@ -371,10 +385,11 @@ struct ThinkingNotifier {
 }
 
 impl ThinkingNotifier {
-    fn new(shared: Arc<SharedDaemon>, sender: String) -> Arc<Self> {
+    fn new(shared: Arc<SharedDaemon>, sender: String, preview: mpsc::Sender<String>) -> Arc<Self> {
         Arc::new(Self {
             shared,
             sender,
+            preview,
             count: AtomicUsize::new(0),
             sent: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -521,6 +536,7 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
             return;
         }
         st.in_flight_players.insert(player_key.clone());
+        st.last_reply_at.retain(|_, t| t.elapsed() < Duration::from_millis(shared.cfg.ai_cooldown_ms));
         st.last_reply_at.insert(player_key.clone(), now);
         st.global_request_times.push_back(now);
         st.active_requests += 1;
@@ -535,14 +551,38 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
     );
 
     tokio::spawn(async move {
-        let notifier = ThinkingNotifier::new(Arc::clone(&shared), whisper.sender.clone());
-        let res = request_ai_reply(
+        let started = Instant::now();
+        let (tx, mut rx) = mpsc::channel(1);
+        let notifier = ThinkingNotifier::new(Arc::clone(&shared), whisper.sender.clone(), tx);
+        let prefix = format!("{} {} ", shared.cfg.ai_reply_command, whisper.sender);
+        let max_chunk = reply_limit(&shared, &whisper.sender);
+        let request = request_ai_reply(
             Arc::clone(&shared),
             whisper.sender.clone(),
             whisper.content.clone(),
             Arc::clone(&notifier),
-        )
-        .await;
+        );
+        tokio::pin!(request);
+        let mut early = None;
+        let mut first_ms = None;
+        let res = tokio::select! {
+            biased;
+            result = &mut request => result,
+            Some(part) = rx.recv() => {
+                notifier.cancel();
+                let can_send = notifier.sent_at.lock().unwrap().is_none_or(|t| t.elapsed() >= Duration::from_millis(shared.cfg.ai_chunk_delay_ms));
+                if can_send && !shared.stopping.load(Ordering::Acquire)
+                    && shared.send_mc_chat(format!("{}{}", prefix, part)).await.is_ok() {
+                    early = Some((part, Instant::now()));
+                    first_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                request.await
+            }
+        };
+        {
+            let mut st = shared.ai_state.lock().unwrap();
+            st.active_requests = st.active_requests.saturating_sub(1);
+        }
         notifier.cancel();
 
         match res {
@@ -558,22 +598,35 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
                             }
                         }
                     }
-                    let prefix = format!("{} {} ", shared.cfg.ai_reply_command, whisper.sender);
-                    let max_chunk = shared
-                        .cfg
-                        .ai_max_reply_length
-                        .min(250usize.saturating_sub(prefix.chars().count()))
-                        .max(16);
                     let chunks = split_reply_chunks(&reply, max_chunk, shared.cfg.ai_max_chunks);
-                    for (idx, chunk) in chunks.iter().enumerate() {
-                        if shared.stopping.load(Ordering::Acquire) {
+                    let skip = usize::from(early.as_ref().is_some_and(|(part, _)| chunks.first() == Some(part)));
+                    let mut last = early.map(|(_, t)| t);
+                    let mut sent = skip;
+                    for chunk in chunks.iter().skip(skip) {
+                        if let Some(at) = last {
+                            sleep(Duration::from_millis(shared.cfg.ai_chunk_delay_ms).saturating_sub(at.elapsed())).await;
+                        }
+                        if shared.stopping.load(Ordering::Acquire) { break; }
+                        if let Err(err) = shared.send_mc_chat(format!("{}{}", prefix, chunk)).await {
+                            log_json(&shared.redactor, "warn", "ai chat delivery failed", json!({"error":err.to_string()}));
                             break;
                         }
-                        if idx > 0 && shared.cfg.ai_chunk_delay_ms > 0 {
-                            sleep(Duration::from_millis(shared.cfg.ai_chunk_delay_ms)).await;
-                        }
-                        let _ = shared.send_mc_chat(format!("{}{}", prefix, chunk)).await;
+                        last = Some(Instant::now());
+                        sent += 1;
+                        first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                     }
+                    let Some(first_ms) = first_ms else {
+                        shared.ai_state.lock().unwrap().in_flight_players.remove(&player_key);
+                        return;
+                    };
+                    let (p50, p95) = {
+                        let mut st = shared.ai_state.lock().unwrap();
+                        if st.latencies.len() == 100 { st.latencies.pop_front(); }
+                        st.latencies.push_back(first_ms);
+                        let mut times = st.latencies.iter().copied().collect::<Vec<_>>();
+                        times.sort_unstable();
+                        (times[(times.len()-1)/2], times[(times.len()*95).div_ceil(100)-1])
+                    };
                     let reply_preview: String = reply.chars().take(160).collect();
                     log_json(
                         &shared.redactor,
@@ -588,7 +641,7 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
                             "wikiTitles": wiki_titles,
                             "wikiLookups": notifier.count.load(Ordering::Acquire),
                             "wikiThinkingSent": notifier.sent.load(Ordering::Acquire),
-                            "chunks": chunks.len(),
+                            "chunks": sent, "firstQueuedMs":first_ms, "p50Ms":p50, "p95Ms":p95,
                             "reply": reply_preview
                         }),
                     );
@@ -605,7 +658,7 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
                         "error": err_msg
                     }),
                 );
-                if is_timeout && !shared.stopping.load(Ordering::Acquire) {
+                if early.is_none() && is_timeout && !shared.stopping.load(Ordering::Acquire) {
                     let msg = format!(
                         "{} {} 抱歉，刚才查询思考超时了，可以稍后再问我一次。",
                         shared.cfg.ai_reply_command, whisper.sender
@@ -617,7 +670,6 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
 
         let mut st = shared.ai_state.lock().unwrap();
         st.in_flight_players.remove(&player_key);
-        st.active_requests = st.active_requests.saturating_sub(1);
     });
 }
 
@@ -634,7 +686,7 @@ async fn request_ai_reply(
     let (history, prior_wiki, cached_tool_cap) = {
         let mut st = shared.ai_state.lock().unwrap();
         st.prune_histories(ttl);
-        let rec = st.histories.get(&player_key).cloned();
+        let rec = st.histories.get(&player_key);
         let hist = if use_context {
             rec.as_ref()
                 .map(|r| {
@@ -647,7 +699,7 @@ async fn request_ai_reply(
             Vec::new()
         };
         let pw = if use_context {
-            rec.and_then(|r| r.last_wiki)
+            rec.and_then(|r| r.last_wiki.clone())
                 .filter(|w| !w.context_text.is_empty() && w.updated_at.elapsed() <= ttl)
         } else {
             None
@@ -670,6 +722,9 @@ async fn request_ai_reply(
     let wiki_method: Arc<Mutex<String>> = Arc::new(Mutex::new("none".to_string()));
     let latest_wiki: Arc<Mutex<Option<WikiSnapshot>>> = Arc::new(Mutex::new(None));
 
+    // Do not repeat excerpts already present verbatim in the conversation.
+    let prior_wiki = prior_wiki.filter(|snapshot| !messages.iter()
+        .any(|msg| msg.role == "assistant" && msg.content.contains(&snapshot.context_text)));
     let append_prior_wiki = |base_prompt: &str| -> String {
         if let Some(ref pw) = prior_wiki {
             format!(
@@ -699,6 +754,7 @@ async fn request_ai_reply(
                 intent.query.clone()
             };
             let n_clone = Arc::clone(&notifier_ref);
+            let wiki_started = Instant::now();
             let wiki_res = search_minecraft_wiki(
                 &search_input,
                 WikiSearchOptions {
@@ -742,7 +798,7 @@ async fn request_ai_reply(
                         "sender": sender_ref,
                         "query": wiki_res.query,
                         "terms": wiki_res.terms,
-                        "reason": intent.reason,
+                        "reason": intent.reason, "wikiMs": wiki_started.elapsed().as_millis(),
                         "titles": titles_snap,
                         "cached": wiki_res.cached
                     }),
@@ -782,7 +838,8 @@ async fn request_ai_reply(
                 service_tier: shared_ref.cfg.ai_service_tier.clone(),
                 max_tokens: 260,
                 timeout_ms: shared_ref.cfg.ai_timeout_ms,
-                stream: false,
+                stream: shared_ref.cfg.ai_max_chunks > 1 && shared_ref.cfg.ai_stream,
+                preview: Some((notifier_ref.preview.clone(), reply_limit(&shared_ref, &sender_ref))),
                 allow_chat_fallback: None,
                 tools: None,
                 first_round_tool_choice: None,
@@ -817,7 +874,7 @@ async fn request_ai_reply(
                     Arc::clone(&shared),
                     sender.clone(),
                     content.clone(),
-                    messages.clone(),
+                    messages,
                     prior_wiki.clone(),
                     Arc::clone(&wiki_titles),
                     Arc::clone(&wiki_method),
@@ -880,7 +937,7 @@ async fn request_ai_reply(
             Arc::clone(&shared),
             sender.clone(),
             content.clone(),
-            messages.clone(),
+            messages,
             prior_wiki.clone(),
             Arc::clone(&wiki_titles),
             Arc::clone(&wiki_method),
@@ -890,6 +947,11 @@ async fn request_ai_reply(
         .await?
     };
 
+    log_json(&shared.redactor, "info", "ai response timing", json!({
+        "headersMs":ai_res.headers_ms, "firstDataMs":ai_res.first_data_ms, "ttftMs":ai_res.ttft_ms,
+        "totalMs":ai_res.total_ms, "textEvents":ai_res.text_events, "inputTokens":ai_res.input_tokens,
+        "outputTokens":ai_res.output_tokens, "streamed":ai_res.streamed, "wikiCacheCounts":crate::wiki::cache_counts()
+    }));
     if ai_res.reply.is_empty() {
         return Err(("AI API returned empty content".into(), false));
     }
@@ -1067,6 +1129,7 @@ where
         max_tokens: 260,
         timeout_ms: shared.cfg.ai_timeout_ms,
         stream: false,
+        preview: None,
         allow_chat_fallback: None,
         tools: Some(vec![mc_wiki_tool_def()]),
         first_round_tool_choice: Some(if has_auto_intent {
@@ -1392,6 +1455,7 @@ pub async fn run_daemon() -> Result<()> {
         status: RwLock::new(BotStatus::new(&cfg)),
         cfg,
         redactor,
+        status_writer: tokio::sync::Mutex::new(()),
         status_dirty: AtomicBool::new(true),
         status_warn_shown: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
@@ -1410,8 +1474,15 @@ pub async fn run_daemon() -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(
             shared_flush.cfg.status_interval_ms.max(1000),
         ));
+        let mut last_cleanup = Instant::now();
         loop {
             interval.tick().await;
+            if last_cleanup.elapsed() >= Duration::from_secs(60) {
+                let mut state = shared_flush.ai_state.lock().unwrap();
+                state.prune_histories(Duration::from_millis(shared_flush.cfg.ai_history_ttl_ms));
+                state.last_reply_at.retain(|_, at| at.elapsed() < Duration::from_millis(shared_flush.cfg.ai_cooldown_ms));
+                last_cleanup = Instant::now();
+            }
             if shared_flush.stopping.load(Ordering::Acquire) {
                 break;
             }
@@ -1444,7 +1515,7 @@ pub async fn run_daemon() -> Result<()> {
         }
         shared_sig.flush_status(true).await;
         if let Some(ref tx) = *shared_sig.active_cmd_tx.read().await {
-            let _ = tx.send(McCommand::Disconnect);
+            let _ = tx.try_send(McCommand::Disconnect);
         }
         let _ = shutdown_tx.send(true);
     });
@@ -1481,8 +1552,8 @@ pub async fn run_daemon() -> Result<()> {
             }),
         );
 
-        let (mc_evt_tx, mut mc_evt_rx) = mpsc::unbounded_channel::<McEvent>();
-        let (mc_cmd_tx, mc_cmd_rx) = mpsc::unbounded_channel::<McCommand>();
+        let (mc_evt_tx, mut mc_evt_rx) = mpsc::channel::<McEvent>(512);
+        let (mc_cmd_tx, mc_cmd_rx) = mpsc::channel::<McCommand>(128);
         *shared.active_cmd_tx.write().await = Some(mc_cmd_tx.clone());
 
         let connect_opts = ConnectOptions {
@@ -1503,7 +1574,7 @@ pub async fn run_daemon() -> Result<()> {
         let session_result: Result<bool> = loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
-                    let _ = mc_cmd_tx.send(McCommand::Disconnect);
+                    let _ = mc_cmd_tx.try_send(McCommand::Disconnect);
                     session_handle.abort();
                     break Ok(false);
                 }
@@ -1621,7 +1692,7 @@ pub async fn run_daemon() -> Result<()> {
                                             yp.1 = (yp.1 + dpitch).clamp(-60.0, 60.0);
                                             *yp
                                         };
-                                        if tx_afk.send(McCommand::Look { yaw, pitch }).is_err() {
+                                        if matches!(tx_afk.try_send(McCommand::Look { yaw, pitch }), Err(mpsc::error::TrySendError::Closed(_))) {
                                             break;
                                         }
                                         wait_ms = s_afk.cfg.anti_afk_interval_ms;

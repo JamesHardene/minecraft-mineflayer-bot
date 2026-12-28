@@ -1184,6 +1184,7 @@ fn run_ai_live_test(
     draft: &mut HashMap<String, String>,
     secret: &SecretDraft,
     allow_retry: bool,
+    long: bool,
 ) -> Result<Option<Value>> {
     if draft.get("MC_AI_API_URL").map(|s| s.is_empty()).unwrap_or(true) {
         println!("{}", paint("33", "请先配置 API 地址后再测试。"));
@@ -1204,7 +1205,7 @@ fn run_ai_live_test(
             "\n正在测试连通性与输出速度（模型：{}，协议：{}）...",
             model, proto
         );
-        let payload = build_ai_admin_payload("ai_test", draft, secret, json!({}));
+        let payload = build_ai_admin_payload("ai_test", draft, secret, if long { json!({"prompt":"请用约120个汉字分三句话介绍 Minecraft 红石电路。"}) } else { json!({}) });
         match config_admin_request(&payload) {
             Ok(res) => {
                 let r = res.get("result").cloned().unwrap_or(Value::Null);
@@ -1212,6 +1213,9 @@ fn run_ai_live_test(
                 let fallback = r.get("fallbackUsed").and_then(Value::as_str);
                 let reply = r.get("reply").and_then(Value::as_str).unwrap_or("");
                 let endpoint = r.get("endpoint").and_then(Value::as_str).unwrap_or("");
+                println!("  响应头 {} ms | 首个 SSE 数据块 {} ms | 文本事件 {} | 输入 Token {}",
+                    r["headersMs"], r["firstDataMs"].as_u64().map(|v|v.to_string()).unwrap_or_else(||"-".into()),
+                    r["textEvents"], r["inputTokens"].as_u64().map(|v|v.to_string()).unwrap_or_else(||"-".into()));
                 let ttft = r.get("ttftMs").and_then(Value::as_u64).unwrap_or(0);
                 let total_ms = r.get("totalMs").and_then(Value::as_u64).unwrap_or(0);
                 let streamed = r.get("streamed").and_then(Value::as_bool).unwrap_or(false);
@@ -1424,7 +1428,7 @@ fn run_ai_wizard(draft: &mut HashMap<String, String>, secret: &mut SecretDraft) 
     }
 
     println!("\n[5/7] 实时连通性与速度测试");
-    if let Some(test_res) = run_ai_live_test(draft, secret, true)? {
+    if let Some(test_res) = run_ai_live_test(draft, secret, true, false)? {
         if test_res.get("fallbackUsed").and_then(Value::as_str) == Some("openai_chat")
             && draft.get("MC_AI_PROTOCOL").map(String::as_str) == Some("auto")
         {
@@ -1683,6 +1687,7 @@ async fn test_wiki_lookup_interactive(draft: &HashMap<String, String>) -> Result
         * 1000;
     println!("正在查询 {}：{}...", base_url, keyword);
     let started = std::time::Instant::now();
+    let before = crate::wiki::cache_counts();
     let res = search_minecraft_wiki(
         keyword,
         WikiSearchOptions {
@@ -1694,6 +1699,8 @@ async fn test_wiki_lookup_interactive(draft: &HashMap<String, String>) -> Result
     )
     .await;
     let elapsed = started.elapsed().as_millis();
+    let after = crate::wiki::cache_counts();
+    println!("  Wiki 源缓存命中 {} 次，网络请求 {} 次", after.0-before.0, after.1-before.1);
     if res.pages.is_empty() {
         println!(
             "{}（{} ms）",
@@ -1885,7 +1892,7 @@ async fn ai_menu() -> Result<()> {
 
         println!(
             "  {}",
-            paint("90", "[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | f 工具自测 | k 测试Wiki | p 测试私信 | c 清空上下文]")
+            paint("90", "[w 一键配置向导 | m 拉取并选模型 | t 流式测速 | tt 长文测速 | f 工具自测 | k 测试Wiki | p 测试私信 | c 清空上下文]")
         );
         println!("  {}", paint("90", "[编号单项修改 | s 保存并重启 | 0 返回主菜单]"));
 
@@ -1906,8 +1913,8 @@ async fn ai_menu() -> Result<()> {
                     eprintln!("[mcbot] {}", e);
                 }
             }
-            "t" => {
-                if let Err(e) = run_ai_live_test(&mut draft, &secret, true) {
+            mode @ ("t" | "tt") => {
+                if let Err(e) = run_ai_live_test(&mut draft, &secret, true, mode == "tt") {
                     eprintln!("[mcbot] {}", e);
                 }
             }

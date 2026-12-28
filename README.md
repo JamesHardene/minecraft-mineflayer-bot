@@ -46,7 +46,7 @@ sudo ./install-minecraft-bot-bootstrap.sh
 
 ```bash
 # 固定安装指定 Release
-sudo MCBOT_RELEASE_TAG=v2.0.0 ./install-minecraft-bot-bootstrap.sh
+sudo MCBOT_RELEASE_TAG=v2.0.1 ./install-minecraft-bot-bootstrap.sh
 
 # 非交互环境变量安装（密码建议交互输入，自动化时请使用短生命周期环境变量）
 sudo env \
@@ -213,3 +213,10 @@ sudo /usr/local/sbin/mcbot-uninstall
 ```
 
 该操作会停止并移除 `systemd` 服务、`/usr/local/bin/mcbot`、`/opt/minecraft-bot`、`/etc/minecraft-bot`、`/var/lib/minecraft-bot` 以及 `minecraft-bot` 系统用户/组。
+
+## v2.0.1 性能与诊断
+
+- 原配置可以直接使用。明确选择 Gemini 且允许多段时，普通私信及前置检索默认尝试流式回复。首段达到字数上限并收到后续文字时可提前发送。工具调用保持完整响应。可设置 `MC_AI_STREAM=false` 关闭，其他协议可设置 `true` 试用。部分不支持流式的 HTTP 错误会触发一次普通请求重试。
+- AI 菜单 `t` 测试短回答，`tt` 测试长回答，显示响应头、首个 SSE 数据块、首字和文本事件数。`k` 显示当前进程的 Wiki 缓存及网络请求次数。
+- Wiki 超时覆盖整次查询。主词条正文返回后，其他词条最多再等 900 毫秒，且不超过查询总时限。超时可能使参考资料减少。
+- 日志中 `firstQueuedMs` 从处理私信到首段进入发送队列为止，P50 和 P95 统计最近最多 100 条成功入队的回复，不含服务器投递时间。模型计时按最终 HTTP 请求记录。

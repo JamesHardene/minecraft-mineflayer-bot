@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -176,11 +176,10 @@ impl<'a> PacketReader<'a> {
         let mut result = 0u32;
         loop {
             let byte = self.read_u8()?;
+            if num_read == 5 { bail!("VarInt too big"); }
             result |= ((byte & 0x7f) as u32) << (7 * num_read);
             num_read += 1;
-            if num_read > 5 {
-                bail!("VarInt too big");
-            }
+
             if (byte & 0x80) == 0 {
                 return Ok(result as i32);
             }
@@ -382,60 +381,75 @@ pub fn strip_mc_formatting(s: &str) -> String {
     out
 }
 
-pub async fn read_varint_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<i32> {
-    let mut num_read = 0u32;
-    let mut result = 0u32;
-    loop {
-        let mut buf = [0u8; 1];
-        reader.read_exact(&mut buf).await?;
-        let byte = buf[0];
-        result |= ((byte & 0x7f) as u32) << (7 * num_read);
-        num_read += 1;
-        if num_read > 5 {
-            bail!("VarInt too big");
+
+#[derive(Default)]
+pub struct PacketBuffer {
+    ready: bool,
+    prefix: u32,
+    shift: u32,
+    filled: usize,
+    frame: Vec<u8>,
+    decoded: Vec<u8>,
+}
+
+impl PacketBuffer {
+    // Progress survives cancellation when the command branch wins select!.
+    pub async fn read<'a, R: AsyncRead + Unpin>(
+        &'a mut self, reader: &mut R, compression: Option<i32>,
+    ) -> Result<(i32, &'a [u8])> {
+        if self.ready {
+            self.frame.clear();
+            self.decoded.clear();
+            self.frame.shrink_to(256 * 1024);
+            self.decoded.shrink_to(256 * 1024);
+            self.ready = false;
         }
-        if (byte & 0x80) == 0 {
-            return Ok(result as i32);
+        while self.frame.is_empty() {
+            let byte = reader.read_u8().await?;
+            if self.shift == 28 && byte > 7 { bail!("invalid frame length"); }
+            self.prefix |= u32::from(byte & 127) << self.shift;
+            self.shift += 7;
+            if byte < 128 {
+                let len = self.prefix as usize;
+                if len == 0 || len > MAX_PACKET_SIZE { bail!("invalid packet length: {}", len); }
+                self.frame.resize(len, 0);
+                self.prefix = 0;
+                self.shift = 0;
+            }
         }
+        while self.filled < self.frame.len() {
+            let n = reader.read(&mut self.frame[self.filled..]).await?;
+            if n == 0 { bail!("unexpected end of file in packet"); }
+            self.filled += n;
+        }
+        self.filled = 0;
+        self.ready = true;
+        let payload = if compression.is_some() {
+            let mut r = PacketReader::new(&self.frame);
+            let len = r.read_varint()? as usize;
+            if len > MAX_PACKET_SIZE { bail!("invalid decompressed length"); }
+            if len == 0 {
+                &self.frame[r.pos..]
+            } else {
+                self.decoded.clear();
+                ZlibDecoder::new(&self.frame[r.pos..]).take(len as u64 + 1)
+                    .read_to_end(&mut self.decoded)?;
+                if self.decoded.len() != len { bail!("decompressed length mismatch"); }
+                &self.decoded[..]
+            }
+        } else { &self.frame[..] };
+        let mut pr = PacketReader::new(payload);
+        let id = pr.read_varint()?;
+        Ok((id, &payload[pr.pos..]))
     }
 }
 
 pub async fn read_raw_packet<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    compression_threshold: Option<i32>,
+    reader: &mut R, compression: Option<i32>,
 ) -> Result<(i32, Vec<u8>)> {
-    let packet_len = read_varint_async(reader).await?;
-    if packet_len <= 0 || (packet_len as usize) > MAX_PACKET_SIZE {
-        bail!("invalid packet length: {}", packet_len);
-    }
-    let mut frame = vec![0u8; packet_len as usize];
-    reader.read_exact(&mut frame).await?;
-
-    let payload = if compression_threshold.is_some() {
-        let mut r = PacketReader::new(&frame);
-        let data_len = r.read_varint()?;
-        if data_len < 0 || (data_len as usize) > MAX_PACKET_SIZE {
-            bail!("invalid uncompressed packet length: {}", data_len);
-        }
-        let rest = &frame[r.pos..];
-        if data_len == 0 {
-            rest.to_vec()
-        } else {
-            let mut decoder = ZlibDecoder::new(rest);
-            let mut out = Vec::with_capacity(data_len as usize);
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| anyhow!("zlib decompress failed: {}", e))?;
-            out
-        }
-    } else {
-        frame
-    };
-
-    let mut pr = PacketReader::new(&payload);
-    let packet_id = pr.read_varint()?;
-    let body = payload[pr.pos..].to_vec();
-    Ok((packet_id, body))
+    let mut packets = PacketBuffer::default();
+    let (id, body) = packets.read(reader, compression).await?;
+    Ok((id, body.to_vec()))
 }
 
 pub async fn write_raw_packet<W: AsyncWrite + Unpin>(
@@ -511,5 +525,34 @@ mod tests {
         let mut r = PacketReader::new(&buf);
         let val = r.read_anonymous_nbt().unwrap();
         assert_eq!(extract_chat_text(&val), "hello world");
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    #[tokio::test]
+    async fn cancelled_prefix_and_payload_resume() {
+        let (mut tx, mut rx) = tokio::io::duplex(256);
+        let mut buf = PacketBuffer::default();
+        for part in [&[0x80u8][..], &[1, 42, 7][..]] {
+            tx.write_all(part).await.unwrap();
+            assert!(futures_util::poll!(Box::pin(buf.read(&mut rx, None))).is_pending());
+        }
+        tx.write_all(&[7; 126]).await.unwrap();
+        tx.write_all(&[1, 9]).await.unwrap();
+        assert_eq!(buf.read(&mut rx, None).await.unwrap(), (42, &[7;127][..]));
+        assert_eq!(buf.read(&mut rx, None).await.unwrap(), (9, &[][..]));
+    }
+
+    #[tokio::test]
+    async fn compressed_and_plain_frames() {
+        let (mut tx, mut rx) = tokio::io::duplex(512);
+        let mut buf = PacketBuffer::default();
+        for threshold in [Some(1), Some(100), None] {
+            write_raw_packet(&mut tx, &[5,6,7], threshold).await.unwrap();
+            assert_eq!(buf.read(&mut rx, threshold).await.unwrap(), (5, &[6,7][..]));
+        }
+        assert!(buf.read(&mut &[255u8;6][..], None).await.is_err());
     }
 }

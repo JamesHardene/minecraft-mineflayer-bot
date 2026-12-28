@@ -1,11 +1,11 @@
 use crate::config::{normalize_wiki_base_url, DEFAULT_WIKI_BASE_URL};
 use anyhow::{anyhow, bail, Result};
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const WIKI_USER_AGENT: &str =
@@ -155,9 +155,13 @@ fn shared_http_client() -> &'static reqwest::Client {
 
 pub fn apply_mc_aliases(text: &str) -> String {
     let mut out = text.to_string();
-    for &(slang, official) in MC_SLANG_ALIASES {
-        let re = Regex::new(&format!("(?i){}", regex::escape(slang))).unwrap();
-        out = re.replace_all(&out, format!(" {} ", official)).into_owned();
+    static RULES: OnceLock<Vec<(Regex, String)>> = OnceLock::new();
+    for (re, replacement) in RULES.get_or_init(|| MC_SLANG_ALIASES.iter().map(|(slang, official)| {
+        (Regex::new(&format!("(?i){}", regex::escape(slang))).unwrap(), format!(" {} ", official))
+    }).collect()) {
+        if let std::borrow::Cow::Owned(updated) = re.replace_all(&out, replacement.as_str()) {
+            out = updated;
+        }
     }
     collapse_spaces(&out)
 }
@@ -558,7 +562,17 @@ fn rank_search_results<'a>(results: &'a [Value], query: &str) -> Vec<&'a Value> 
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
-async fn wiki_api_fetch(base_url: &str, params: &[(&str, &str)], timeout_ms: u64) -> Result<Value> {
+// Cache the source response before selecting excerpts for a specific question.
+type SourceCell = Arc<tokio::sync::OnceCell<(Instant, Result<Arc<Value>, String>)>>;
+static SOURCE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SOURCE_FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn cache_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SOURCE_HITS.load(Relaxed), SOURCE_FETCHES.load(Relaxed))
+}
+
+async fn wiki_api_fetch(base_url: &str, params: &[(&str, &str)], timeout_ms: u64) -> Result<Arc<Value>> {
     let mut url = url::Url::parse(&format!("{}/api.php", base_url))
         .map_err(|e| anyhow!("invalid wiki base url: {}", e))?;
     {
@@ -569,6 +583,37 @@ async fn wiki_api_fetch(base_url: &str, params: &[(&str, &str)], timeout_ms: u64
             qp.append_pair(k, v);
         }
     }
+    static SOURCES: OnceLock<Mutex<HashMap<String, SourceCell>>> = OnceLock::new();
+    let key = url.to_string();
+    let cell = {
+        let mut entries = SOURCES.get_or_init(Default::default).lock().unwrap();
+        entries.retain(|_, cell| match cell.get() {
+            None => Arc::strong_count(cell) > 1,
+            Some((at, result)) => at.elapsed() < if result.is_ok() { WIKI_CACHE_TTL } else { Duration::from_secs(5) },
+        });
+        if entries.len() >= 32 && !entries.contains_key(&key) {
+            if let Some(oldest) = entries.iter().filter_map(|(k,c)| c.get().map(|v| (k.clone(),v.0))).min_by_key(|v| v.1) {
+                entries.remove(&oldest.0);
+            }
+        }
+        if entries.len() >= 32 && !entries.contains_key(&key) {
+            SourceCell::default()
+        } else {
+            entries.entry(key).or_default().clone()
+        }
+    };
+    let mut fetched = false;
+    let (_, result) = cell.get_or_init(|| async {
+        fetched = true;
+        SOURCE_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let value = fetch_source(url, timeout_ms).await.map(Arc::new).map_err(|e| e.to_string());
+        (Instant::now(), value)
+    }).await;
+    if !fetched { SOURCE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    result.clone().map_err(|e| anyhow!(e))
+}
+
+async fn fetch_source(url: url::Url, timeout_ms: u64) -> Result<Value> {
     let res = shared_http_client()
         .get(url)
         .header("Accept", "application/json")
@@ -768,7 +813,7 @@ impl<'a> Default for WikiSearchOptions<'a> {
     }
 }
 
-/// Search Chinese Minecraft Wiki concurrently across extracted terms, with 10-minute LRU cache.
+/// Search Chinese Minecraft Wiki concurrently across extracted terms, with 10-minute TTL cache.
 pub async fn search_minecraft_wiki<F>(
     raw_query: &str,
     opts: WikiSearchOptions<'_>,
@@ -820,18 +865,7 @@ where
         .clamp(1, 3);
     let max_chars = opts.max_chars.unwrap_or(1600).clamp(400, 2600);
 
-    let cache_key = format!(
-        "{}|{}|{}|{}",
-        base_url,
-        terms.join("|").to_lowercase(),
-        focus_keywords
-            .iter()
-            .take(4)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(","),
-        max_pages
-    );
+    let cache_key = format!("{:?}", (&base_url, &terms, &focus_keywords, max_pages, max_chars));
 
     // Check cache
     {
@@ -859,7 +893,8 @@ where
     }
 
     // Concurrent multi-term fetch!
-    let futs = target_terms.iter().enumerate().map(|(idx, term)| {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut futs: FuturesUnordered<_> = target_terms.iter().enumerate().map(|(idx, term)| {
         let budget = if idx == 0 {
             per_page_chars.max(650)
         } else {
@@ -869,14 +904,22 @@ where
         let term_owned = term.clone();
         let focus_owned = focus_keywords.clone();
         async move {
-            fetch_single_term_page(&base_ref, &term_owned, &focus_owned, budget, timeout_ms)
-                .await
-                .ok()
-                .flatten()
+            let page = fetch_single_term_page(&base_ref, &term_owned, &focus_owned, budget, timeout_ms)
+                .await.ok().flatten();
+            (idx, page)
         }
-    });
+    }).collect();
 
-    let fetched = join_all(futs).await;
+    // Preserve term order and give secondary terms a grace period after a primary hit.
+    let mut fetched = vec![None; target_terms.len()];
+    let mut until = deadline;
+    while let Ok(Some((idx, page))) = tokio::time::timeout_at(until, futs.next()).await {
+        if idx == 0 && page.as_ref().is_some_and(|p| !p.extract.is_empty()) {
+            until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(900));
+        }
+        fetched[idx] = page;
+    }
+    drop(futs);
     let mut pages = Vec::new();
     let mut seen_titles = HashSet::new();
     for maybe_page in fetched {
@@ -898,7 +941,7 @@ where
         cached: false,
     };
 
-    {
+    if !result.pages.is_empty() && result.pages.len() == result.terms.len() && result.pages.iter().all(|p| !p.extract.is_empty()) {
         let mut guard = wiki_cache().lock().unwrap();
         if guard.len() >= WIKI_CACHE_MAX_SIZE {
             if let Some(oldest_key) = guard
@@ -924,6 +967,54 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn source_cache_coalesces_and_reuses_across_questions() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket,_) = listener.accept().await.unwrap();
+            let mut buf = [0;4096];
+            socket.read(&mut buf).await.unwrap();
+            let body = json!({"query":{"pages":[{"title":"信标","extract":"信标是一种特殊的功能型方块，它可以向天空发射光柱。"}]}}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+        });
+        let fetch = |size| fetch_single_term_page(&base,"信标",&[],size,1500);
+        let (a,b) = tokio::join!(fetch(400),fetch(600));
+        server.await.unwrap();
+        for result in [a,b,fetch(800).await] {
+            assert_eq!(result.unwrap().unwrap().title,"信标");
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_secondary_does_not_hold_primary_until_timeout() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let query = "下半砖铺一层地毯能避免小黑瞬移上面吗？";
+        let terms = extract_search_terms(query);
+        assert!(terms.len() > 1);
+        let key = url::form_urlencoded::byte_serialize(terms[0].as_bytes()).collect::<String>();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket,_) = listener.accept().await.unwrap();
+                let mut buf = [0;4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                if String::from_utf8_lossy(&buf[..n]).contains(&key) {
+                    let body = json!({"query":{"pages":[{"title":"主条目","extract":"这是一个供测试使用的主条目，它包含超过二十个汉字的正文内容。"}]}}).to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                } else { held.push(socket); }
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3),search_minecraft_wiki(query,
+            WikiSearchOptions {base_url:&base,timeout_ms:6000,..Default::default()},|_,_|{})).await.unwrap();
+        server.abort();
+        assert_eq!(result.pages.len(),1);
+        assert_eq!(result.pages[0].title,"主条目");
+    }
 
     #[test]
     fn test_slang_and_term_extraction() {

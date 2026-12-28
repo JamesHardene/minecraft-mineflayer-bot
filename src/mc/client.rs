@@ -139,7 +139,7 @@ impl DebugRing {
         state: ConnState,
         name: impl Into<String>,
         detail: impl Into<String>,
-        tx: &mpsc::UnboundedSender<McEvent>,
+        tx: &mpsc::Sender<McEvent>,
     ) {
         if !self.enabled {
             return;
@@ -155,7 +155,7 @@ impl DebugRing {
             self.entries.pop_front();
         }
         self.entries.push_back(entry.clone());
-        let _ = tx.send(McEvent::PacketDebug(entry));
+        let _ = tx.try_send(McEvent::PacketDebug(entry));
     }
 
     fn snapshot(&self) -> Vec<PacketDebugEntry> {
@@ -273,8 +273,8 @@ fn build_command_packet(spec: &ProtocolSpec, command: &str) -> Vec<u8> {
 /// Returns `Ok(true)` if cleanly kicked/stopped, `Ok(false)` on EOF/clean disconnect, `Err` on transport/protocol error.
 pub async fn run_session(
     opts: ConnectOptions,
-    event_tx: mpsc::UnboundedSender<McEvent>,
-    mut cmd_rx: mpsc::UnboundedReceiver<McCommand>,
+    event_tx: mpsc::Sender<McEvent>,
+    mut cmd_rx: mpsc::Receiver<McCommand>,
 ) -> Result<bool> {
     let protocol = if opts.version.eq_ignore_ascii_case("auto") {
         let (p, _) = probe_server_protocol(&opts.host, opts.port).await?;
@@ -349,7 +349,7 @@ pub async fn run_session(
         stream: &mut TcpStream,
         compression: Option<i32>,
         debug_ring: &mut DebugRing,
-        event_tx: &mpsc::UnboundedSender<McEvent>,
+        event_tx: &mpsc::Sender<McEvent>,
     ) -> Result<()> {
         let brand = build_vanilla_brand_packet(CFG_C2S_CUSTOM_PAYLOAD);
         write_raw_packet(stream, &brand, compression).await?;
@@ -372,6 +372,7 @@ pub async fn run_session(
         Ok(())
     }
 
+    let mut packets = super::codec::PacketBuffer::default();
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -407,7 +408,7 @@ pub async fn run_session(
                     }
                 }
             }
-            pkt = read_raw_packet(&mut stream, compression) => {
+            pkt = packets.read(&mut stream, compression) => {
                 let (pkt_id, body) = match pkt {
                     Ok(v) => v,
                     Err(e) => {
@@ -430,7 +431,7 @@ pub async fn run_session(
                                 let _ = event_tx.send(McEvent::Kicked {
                                     reason,
                                     last_packets: debug_ring.snapshot(),
-                                });
+                                }).await;
                                 return Ok(true);
                             }
                             LOGIN_S2C_ENCRYPTION_BEGIN => {
@@ -496,7 +497,7 @@ pub async fn run_session(
                                 let _ = event_tx.send(McEvent::Kicked {
                                     reason: if reason.is_empty() { "disconnected in configuration".into() } else { reason },
                                     last_packets: debug_ring.snapshot(),
-                                });
+                                }).await;
                                 return Ok(true);
                             }
                             CFG_S2C_KEEP_ALIVE => {
@@ -589,13 +590,13 @@ pub async fn run_session(
                                 uuid: bot_uuid.to_string(),
                                 protocol,
                                 world: world_name.clone(),
-                            });
+                            }).await;
                         } else if pkt_id == s2c.respawn {
                             player_loaded_sent = false;
                             if let Ok(w) = parse_spawn_info_world(&body) {
                                 world_name = Some(w.clone());
                                 debug_ring.record("S->C", state, "respawn", format!("world={}", w), &event_tx);
-                                let _ = event_tx.send(McEvent::WorldChanged { world: w });
+                                let _ = event_tx.send(McEvent::WorldChanged { world: w }).await;
                             } else {
                                 debug_ring.record("S->C", state, "respawn", "", &event_tx);
                             }
@@ -665,7 +666,7 @@ pub async fn run_session(
                                     yaw: pos_yaw,
                                     pitch: pos_pitch,
                                     world: world_name.clone(),
-                                });
+                                }).await;
                             } else {
                                 let _ = event_tx.send(McEvent::Position {
                                     x: pos_x,
@@ -673,7 +674,7 @@ pub async fn run_session(
                                     z: pos_z,
                                     yaw: pos_yaw,
                                     pitch: pos_pitch,
-                                });
+                                }).await;
                             }
                         } else if pkt_id == s2c.chunk_batch_finished {
                             let mut r = PacketReader::new(&body);
@@ -734,7 +735,7 @@ pub async fn run_session(
                             let _ = event_tx.send(McEvent::Kicked {
                                 reason: if reason.is_empty() { "kicked by server".into() } else { reason },
                                 last_packets: debug_ring.snapshot(),
-                            });
+                            }).await;
                             return Ok(true);
                         } else if pkt_id == s2c.system_chat {
                             let mut r = PacketReader::new(&body);
@@ -748,7 +749,7 @@ pub async fn run_session(
                                             json_message: Some(nbt),
                                             position: "system",
                                             sender: None,
-                                        });
+                                        }).await;
                                     }
                                 }
                             }
@@ -760,7 +761,7 @@ pub async fn run_session(
                                         json_message: json_msg,
                                         position: "chat",
                                         sender,
-                                    });
+                                    }).await;
                                 }
                             }
                         } else if pkt_id == s2c.player_chat {
@@ -771,12 +772,12 @@ pub async fn run_session(
                                         json_message: json_msg,
                                         position: "chat",
                                         sender,
-                                    });
+                                    }).await;
                                 }
                             }
                         } else if pkt_id == s2c.player_info {
                             if parse_player_info(&body, &mut players).is_ok() {
-                                emit_players(&players, bot_uuid, &bot_username, &event_tx);
+                                emit_players(&players, bot_uuid, &bot_username, &event_tx).await;
                             }
                         } else if pkt_id == s2c.player_remove {
                             let mut r = PacketReader::new(&body);
@@ -786,7 +787,7 @@ pub async fn run_session(
                                         players.remove(&u);
                                     }
                                 }
-                                emit_players(&players, bot_uuid, &bot_username, &event_tx);
+                                emit_players(&players, bot_uuid, &bot_username, &event_tx).await;
                             }
                         }
                         // All other 125+ Play S2C packets (chunks, entities, particles, light, etc.) are discarded zero-copy.
@@ -797,11 +798,11 @@ pub async fn run_session(
     }
 }
 
-fn emit_players(
+async fn emit_players(
     players: &HashMap<Uuid, PlayerEntry>,
     bot_uuid: Uuid,
     bot_username: &str,
-    event_tx: &mpsc::UnboundedSender<McEvent>,
+    event_tx: &mpsc::Sender<McEvent>,
 ) {
     let mut names: Vec<String> = players
         .values()
@@ -822,7 +823,7 @@ fn emit_players(
     let _ = event_tx.send(McEvent::PlayersUpdated {
         players: names,
         bot_latency_ms: latency,
-    });
+    }).await;
 }
 
 fn parse_json_or_raw_reason(raw: &str) -> String {

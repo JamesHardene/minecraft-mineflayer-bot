@@ -65,6 +65,7 @@ pub const EDITABLE_KEYS: &[&str] = &[
     "MC_AI_MAX_HISTORY",
     "MC_AI_HISTORY_TTL_MINUTES",
     "MC_AI_MAX_REPLY_LENGTH",
+    "MC_AI_STREAM",
     "MC_AI_MAX_CHUNKS",
     "MC_AI_CHUNK_DELAY_MS",
     "MC_AI_ALLOWLIST",
@@ -132,6 +133,7 @@ pub struct BotConfig {
     pub ai_max_history: usize,
     pub ai_history_ttl_ms: u64,
     pub ai_max_reply_length: usize,
+    pub ai_stream: bool,
     pub ai_max_chunks: usize,
     pub ai_chunk_delay_ms: u64,
     pub ai_allowlist: HashSet<String>,
@@ -560,6 +562,7 @@ impl BotConfig {
             login_password,
             login_delay_ms: seconds_env_ms("MC_LOGIN_DELAY_SECONDS", 3.0, 0.0, 60.0)?,
             login_command,
+            ai_stream: bool_env("MC_AI_STREAM", ai_protocol == "gemini")?,
             ai_enabled: bool_env("MC_AI_ENABLED", false)?,
             ai_protocol,
             ai_api_url,
@@ -828,6 +831,11 @@ pub fn validate_env_map(values: &mut HashMap<String, String>) -> Result<()> {
 
     let login_cmd = validate_slash_command("MC_LOGIN_COMMAND", &get(values, "MC_LOGIN_COMMAND", "/l"), "/l")?;
     values.insert("MC_LOGIN_COMMAND".into(), login_cmd);
+
+    if let Some(raw) = values.get("MC_AI_STREAM").filter(|v| !v.trim().is_empty()) {
+        let enabled = validate_bool_str("MC_AI_STREAM", raw)?;
+        values.insert("MC_AI_STREAM".into(), enabled);
+    }
 
     let ai_proto = get(values, "MC_AI_PROTOCOL", "auto").to_ascii_lowercase();
     if !AI_PROTOCOLS.contains(&ai_proto.as_str()) {
@@ -1268,6 +1276,7 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
                 max_tokens: 160,
                 timeout_ms: timeout_sec * 1000,
                 stream: true,
+                preview: None,
                 allow_chat_fallback: None,
                 tools: None,
                 first_round_tool_choice: None,
