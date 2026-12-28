@@ -97,10 +97,11 @@ function formatTime(iso) {
 }
 
 function formatClockTime(iso) {
-  const timestamp = iso ? Date.parse(iso) : NaN;
-  const date = Number.isFinite(timestamp) ? new Date(timestamp) : new Date();
+  const parsed = iso ? Date.parse(iso) : NaN;
+  const timestamp = Number.isFinite(parsed) ? parsed : Date.now();
+  const utc8 = new Date(timestamp + 8 * 60 * 60 * 1000);
   const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${pad(utc8.getUTCHours())}:${pad(utc8.getUTCMinutes())}:${pad(utc8.getUTCSeconds())}`;
 }
 
 function statusLabel(status) {
