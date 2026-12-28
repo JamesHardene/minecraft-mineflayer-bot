@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check Bash syntax
         run: |
@@ -22,7 +22,17 @@ jobs:
           bash -n install-minecraft-bot.sh
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        run: |
+          ZIG_VERSION="0.17.1"
+          ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          ZIG_SHA256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"
+          printf '%s  /tmp/%s\n' "${ZIG_SHA256}" "${ZIG_TARBALL}" | sha256sum -c -
+          sudo mkdir -p /usr/local/zig
+          sudo tar -xJf "/tmp/${ZIG_TARBALL}" -C /usr/local/zig --strip-components=1
+          rm -f "/tmp/${ZIG_TARBALL}"
+          echo "/usr/local/zig" >> "$GITHUB_PATH"
+          /usr/local/zig/zig version
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
