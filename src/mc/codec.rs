@@ -319,10 +319,11 @@ fn extract_chat_text_inner(node: &Value, depth: usize) -> String {
                 text.push_str(&extract_chat_text_inner(v, depth + 1));
             } else if let Some(v) = map.get("") {
                 text.push_str(&extract_chat_text_inner(v, depth + 1));
-            } else if let Some(v) = map.get("fallback") {
-                text.push_str(&extract_chat_text_inner(v, depth + 1));
             } else if let Some(v) = map.get("translate") {
                 let key = extract_chat_text_inner(v, depth + 1);
+                let fallback = map
+                    .get("fallback")
+                    .map(|fb| extract_chat_text_inner(fb, depth + 1));
                 let with_args: Vec<String> = match map.get("with") {
                     Some(Value::Array(arr)) => arr
                         .iter()
@@ -331,7 +332,9 @@ fn extract_chat_text_inner(node: &Value, depth: usize) -> String {
                     Some(other) => vec![extract_chat_text_inner(other, depth + 1)],
                     None => Vec::new(),
                 };
-                text.push_str(&format_translation(&key, &with_args));
+                text.push_str(&format_translation(&key, fallback.as_deref(), &with_args));
+            } else if let Some(v) = map.get("fallback") {
+                text.push_str(&extract_chat_text_inner(v, depth + 1));
             }
             if let Some(extra) = map.get("extra") {
                 text.push_str(&extract_chat_text_inner(extra, depth + 1));
@@ -341,7 +344,58 @@ fn extract_chat_text_inner(node: &Value, depth: usize) -> String {
     }
 }
 
-fn format_translation(key: &str, args: &[String]) -> String {
+fn substitute_mc_placeholders(template: &str, args: &[String]) -> Option<String> {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    let mut next_arg = 0usize;
+    let mut matched = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                out.push('%');
+                i += 2;
+                matched = true;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b's' {
+                if let Some(arg) = args.get(next_arg) {
+                    out.push_str(arg);
+                    next_arg += 1;
+                    i += 2;
+                    matched = true;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j + 1 < bytes.len() && bytes[j] == b'$' && bytes[j + 1] == b's' {
+                if let Ok(pos) = template[i + 1..j].parse::<usize>() {
+                    if let Some(arg) = pos.checked_sub(1).and_then(|idx| args.get(idx)) {
+                        out.push_str(arg);
+                        i = j + 2;
+                        matched = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if matched {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn format_translation(key: &str, fallback: Option<&str>, args: &[String]) -> String {
     match key {
         "chat.type.text" if args.len() >= 2 => format!("<{}> {}", args[0], args[1]),
         "chat.type.announcement" if args.len() >= 2 => format!("[{}] {}", args[0], args[1]),
@@ -359,7 +413,11 @@ fn format_translation(key: &str, args: &[String]) -> String {
             format!("{} left the game", args[0])
         }
         _ => {
-            if args.is_empty() {
+            if let Some(fb) = fallback {
+                substitute_mc_placeholders(fb, args).unwrap_or_else(|| fb.to_string())
+            } else if let Some(formatted) = substitute_mc_placeholders(key, args) {
+                formatted
+            } else if args.is_empty() {
                 key.to_string()
             } else {
                 format!("{} ({})", key, args.join(", "))
@@ -525,6 +583,91 @@ mod tests {
         let mut r = PacketReader::new(&buf);
         let val = r.read_anonymous_nbt().unwrap();
         assert_eq!(extract_chat_text(&val), "hello world");
+    }
+
+    #[test]
+    fn test_translation_placeholders_and_fallback() {
+        let single = serde_json::json!({
+            "translate": "%s",
+            "with": ["[生存] [传奇] <CY520> 我想去玩一个好玩的"]
+        });
+        assert_eq!(
+            extract_chat_text(&single),
+            "[生存] [传奇] <CY520> 我想去玩一个好玩的"
+        );
+
+        let positional = serde_json::json!({
+            "translate": "[%2$s] <%1$s> %3$s (100%%)",
+            "with": ["TUANTUAN", "生存", "现在下达一个命令"]
+        });
+        assert_eq!(
+            extract_chat_text(&positional),
+            "[生存] <TUANTUAN> 现在下达一个命令 (100%)"
+        );
+
+        let with_fallback = serde_json::json!({
+            "translate": "custom.server.chat",
+            "fallback": "<%s> %s",
+            "with": ["CY520", "需要极致的工作"]
+        });
+        assert_eq!(extract_chat_text(&with_fallback), "<CY520> 需要极致的工作");
+
+        let unknown_key = serde_json::json!({
+            "translate": "custom.unknown.key",
+            "with": ["arg1", "arg2"]
+        });
+        assert_eq!(
+            extract_chat_text(&unknown_key),
+            "custom.unknown.key (arg1, arg2)"
+        );
+    }
+
+    #[test]
+    fn test_translation_nested_components_and_extra() {
+        let component = serde_json::json!({
+            "translate": "<%s> %s",
+            "with": [
+                {"text": "玩家", "extra": [{"text": "甲"}]},
+                {"translate": "%s", "with": [{"text": "中文消息🙂"}]}
+            ],
+            "extra": [{"text": "！"}]
+        });
+        assert_eq!(extract_chat_text(&component), "<玩家甲> 中文消息🙂！");
+    }
+
+    #[test]
+    fn test_translation_placeholder_edge_cases() {
+        let args = vec!["甲".to_string(), "乙".to_string()];
+        assert_eq!(
+            substitute_mc_placeholders("%2$s / %s / %1$s / %s", &args).as_deref(),
+            Some("乙 / 甲 / 甲 / 乙")
+        );
+        assert_eq!(
+            substitute_mc_placeholders("%s %s %s", &args).as_deref(),
+            Some("甲 乙 %s")
+        );
+        assert_eq!(
+            substitute_mc_placeholders("100%% 中文", &[]).as_deref(),
+            Some("100% 中文")
+        );
+        for template in ["%", "%0$s", "%99$s", "%999999999999999999999999999999$s", "%d", "中文"] {
+            assert_eq!(substitute_mc_placeholders(template, &args), None);
+        }
+    }
+
+    #[test]
+    fn test_translation_known_key_and_plain_fallback() {
+        let vanilla = serde_json::json!({
+            "translate": "chat.type.text",
+            "with": ["CY520", "原版聊天"]
+        });
+        assert_eq!(extract_chat_text(&vanilla), "<CY520> 原版聊天");
+        let fallback = serde_json::json!({
+            "translate": "server.notice",
+            "fallback": "服务器公告"
+        });
+        assert_eq!(extract_chat_text(&fallback), "服务器公告");
+        assert_eq!(extract_chat_text(&serde_json::json!({"fallback": "纯文本"})), "纯文本");
     }
 }
 

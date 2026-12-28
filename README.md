@@ -46,7 +46,7 @@ sudo ./install-minecraft-bot-bootstrap.sh
 
 ```bash
 # 固定安装指定 Release
-sudo MCBOT_RELEASE_TAG=v2.0.2 ./install-minecraft-bot-bootstrap.sh
+sudo MCBOT_RELEASE_TAG=v2.0.3 ./install-minecraft-bot-bootstrap.sh
 
 # 非交互环境变量安装（密码建议交互输入，自动化时请使用短生命周期环境变量）
 sudo env \
@@ -226,3 +226,10 @@ sudo /usr/local/sbin/mcbot-uninstall
 - **单人处理中连发暂存**：同一玩家在上一句尚未回复完成时继续发私信，会暂存并自动合并追问（首次回复「先等一下，我回完上一句马上接着回你。」），待上一句发完后自动带上下文接着回复。
 - **全局 `/m` 发信节流**：所有 AI 私信回复与提示通过全局发信节流器按最小间隔（复用分段间隔并限制在 350–2000 ms）串行发送，避免多人同时回包触发服务器反刷屏踢出。
 - **主界面精简**：主菜单顶部直接展示完整运行状态信息，移除「详细状态」与「重启服务」菜单项（命令行 `mcbot once`/`status`/`watch`/`restart` 保持兼容）。
+
+## v2.0.3 聊天占位符解析修复
+
+- 修复插件服的聊天内容被显示为 `%s (...)` 的问题，支持 `%s`、`%1$s`、`%2$s` 和 `%%` 替换。
+- `translate` 带有 `fallback` 模板时，使用 `with` 参数完成模板替换。兼容嵌套组件、中文内容和附加文本，保留原版翻译键与未知键的兜底行为。
+- 添加回归测试，覆盖位置参数、缺失参数、百分号转义、异常索引和嵌套消息。
+- 本次提供 Linux amd64 / arm64 安装包，Windows 桌面 Demo 保持独立，不包含在本次发布中。
