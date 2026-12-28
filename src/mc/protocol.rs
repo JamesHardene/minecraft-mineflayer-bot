@@ -78,6 +78,7 @@ pub struct PlayS2cIds {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct PlayC2sIds {
     pub teleport_confirm: i32,
     pub chat_command: i32,
@@ -100,6 +101,7 @@ pub struct PlayC2sIds {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct ProtocolSpec {
     pub protocol: i32,
     pub has_code_of_conduct: bool,
@@ -123,6 +125,7 @@ pub const LOGIN_C2S_COOKIE_RESPONSE: i32 = 0x04;
 
 // Configuration S2C (identical across 770-775; 0x13 added in 773+)
 pub const CFG_S2C_COOKIE_REQUEST: i32 = 0x00;
+#[allow(dead_code)]
 pub const CFG_S2C_CUSTOM_PAYLOAD: i32 = 0x01;
 pub const CFG_S2C_DISCONNECT: i32 = 0x02;
 pub const CFG_S2C_FINISH_CONFIGURATION: i32 = 0x03;

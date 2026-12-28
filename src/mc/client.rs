@@ -86,6 +86,7 @@ pub enum McEvent {
 #[derive(Debug, Clone)]
 pub enum McCommand {
     Chat(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Command(String),
     Look { yaw: f32, pitch: f32 },
     Disconnect,

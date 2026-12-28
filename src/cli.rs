@@ -30,6 +30,7 @@ fn status_file_path() -> String {
         .unwrap_or_else(|| "/var/lib/minecraft-bot/status.json".to_string())
 }
 
+#[cfg(unix)]
 fn control_socket_path() -> String {
     env::var("MCBOT_CONTROL_SOCKET")
         .ok()
@@ -198,6 +199,7 @@ fn format_time_utc8(iso: Option<&str>) -> String {
     dt.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+#[cfg(unix)]
 pub fn format_clock_time_utc8(iso: Option<&str>) -> String {
     let dt = iso
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())

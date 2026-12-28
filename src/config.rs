@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/minecraft-bot/minecraft-bot.env";
+#[cfg(unix)]
 pub const SERVICE_GROUP: &str = "minecraft-bot";
 pub const DEFAULT_WIKI_BASE_URL: &str = "https://zh.minecraft.wiki";
 
@@ -85,9 +86,10 @@ pub const PATH_KEYS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct BotConfig {
-    pub data_dir: PathBuf,
     pub status_file: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub control_socket: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub control_max_text: usize,
 
     pub host: String,
@@ -536,7 +538,6 @@ impl BotConfig {
             normalize_wiki_base_url(&env_str("MC_AI_WIKI_BASE_URL").unwrap_or_default());
 
         Ok(Self {
-            data_dir,
             status_file,
             control_socket,
             control_max_text,

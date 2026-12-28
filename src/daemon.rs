@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio::time::sleep;
 
+#[cfg(unix)]
 const CONTROL_LINE_LIMIT: usize = 8192;
 const AI_TOOL_CAPABILITY_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -304,6 +305,7 @@ impl SharedDaemon {
         }
     }
 
+    #[cfg(unix)]
     async fn send_mc_command(&self, command: String) -> Result<()> {
         let st = self.status.read().await;
         if st.status != "online" {
@@ -1273,6 +1275,7 @@ async fn run_control_server(_shared: Arc<SharedDaemon>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_control_text(cfg: &BotConfig, value: Option<&str>) -> Result<String> {
     let text = value.ok_or_else(|| anyhow!("text is required"))?;
     if text.is_empty() {
@@ -1293,6 +1296,7 @@ fn validate_control_text(cfg: &BotConfig, value: Option<&str>) -> Result<String>
     Ok(text.to_string())
 }
 
+#[cfg(unix)]
 async fn handle_control_request(
     shared: &Arc<SharedDaemon>,
     req: &Value,

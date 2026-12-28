@@ -54,10 +54,6 @@ impl PacketWriter {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
-    pub fn write_i16(&mut self, value: i16) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
     pub fn write_i32(&mut self, value: i32) {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
