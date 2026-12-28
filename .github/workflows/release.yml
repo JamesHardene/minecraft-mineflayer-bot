@@ -63,7 +63,7 @@ jobs:
           cp target/aarch64-unknown-linux-musl/release/mcbot dist/minecraft-bot/bin/mcbot-linux-arm64
           chmod +x dist/minecraft-bot/bin/mcbot-linux-amd64 dist/minecraft-bot/bin/mcbot-linux-arm64
           chmod +x dist/minecraft-bot/install.sh dist/minecraft-bot/install-minecraft-bot.sh
-          TAG="${GITHUB_REF_NAME:-v2.0.1}"
+          TAG="${GITHUB_REF_NAME:-v2.0.2}"
           printf '%s\n' "$TAG" > dist/minecraft-bot/VERSION
           (cd dist && zip -r -X ../minecraft-bot-debian.zip minecraft-bot)
           md5sum minecraft-bot-debian.zip > minecraft-bot-debian.zip.md5

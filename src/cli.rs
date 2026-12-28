@@ -246,10 +246,7 @@ fn metric_line(label: &str, value: String) -> String {
     format!("{}{}", paint("36", &format!("{:<14}", label)), value)
 }
 
-fn render_status(st: &Value) -> String {
-    let mut lines = Vec::new();
-    lines.push(paint("1;36", "Minecraft 挂机机器人状态 (Rust v2)"));
-    lines.push(String::new());
+fn append_status_fields(lines: &mut Vec<String>, st: &Value) {
     let status_str = st.get("status").and_then(Value::as_str).unwrap_or("-");
     lines.push(metric_line("状态", status_label(status_str)));
     lines.push(metric_line(
@@ -308,14 +305,21 @@ fn render_status(st: &Value) -> String {
     }
     if let Some(kick) = st.get("kickedReason").and_then(Value::as_str) {
         if !kick.is_empty() {
-            lines.push(metric_line("踢出原因", kick.to_string()));
+            lines.push(metric_line("踢出原因", paint("31", kick)));
         }
     }
     if let Some(err) = st.get("lastError").and_then(Value::as_str) {
         if !err.is_empty() {
-            lines.push(metric_line("最近错误", err.to_string()));
+            lines.push(metric_line("最近错误", paint("31", err)));
         }
     }
+}
+
+fn render_status(st: &Value) -> String {
+    let mut lines = Vec::new();
+    lines.push(paint("1;36", "Minecraft 挂机机器人状态 (Rust v2)"));
+    lines.push(String::new());
+    append_status_fields(&mut lines, st);
     lines.push(String::new());
     lines.join("\n")
 }
@@ -2306,70 +2310,36 @@ fn follow_logs() -> Result<()> {
     Ok(())
 }
 
-fn print_compact_header() -> String {
+fn print_main_header() -> String {
     let (active, enabled) = read_service_state();
     let st = read_status();
-    let addr = val_str(&st, "serverAddress")
-        .or_else(|| {
-            val_str(&st, "host").map(|h| {
-                let p = st.get("port").and_then(Value::as_u64).unwrap_or(25565);
-                format!("{}:{}", h, p)
-            })
-        })
-        .unwrap_or_else(|| "-".into());
-    let latency = st
-        .get("latencyMs")
-        .and_then(Value::as_i64)
-        .map(|ms| format!("{}ms", ms))
-        .unwrap_or_else(|| "-".into());
-    let players = st
-        .get("onlinePlayers")
-        .and_then(Value::as_u64)
-        .map(|n| format!("{}人", n))
-        .unwrap_or_else(|| "-".into());
     let svc_badge = if active == "active" {
         paint("32", &active)
     } else {
         paint("31", &active)
     };
-    let status_str = st.get("status").and_then(Value::as_str).unwrap_or("-");
 
     println!(
-        "\n{} {}  状态: {}  服务: {} ({})",
+        "\n{} {}  服务: {} ({})",
         paint("1;36", "Minecraft 挂机机器人"),
         paint("33", APP_VERSION),
-        status_label(status_str),
         svc_badge,
         enabled
     );
-    println!(
-        "用户: {} | 地址: {} | 延迟: {} | 在线: {}",
-        value_or_dash(val_str(&st, "botUsername")),
-        addr,
-        latency,
-        players
-    );
-    if let Some(kick) = st.get("kickedReason").and_then(Value::as_str) {
-        if !kick.is_empty() {
-            println!("{}", paint("31", &format!("踢出: {}", kick)));
-        }
-    } else if let Some(err) = st.get("lastError").and_then(Value::as_str) {
-        if !err.is_empty() {
-            println!("{}", paint("31", &format!("错误: {}", err)));
-        }
-    }
+    let mut lines = Vec::new();
+    append_status_fields(&mut lines, &st);
+    println!("{}\n", lines.join("\n"));
     active
 }
 
 async fn main_menu() -> Result<()> {
     loop {
-        let active = print_compact_header();
+        let active = print_main_header();
         let is_running = active == "active";
         let toggle_label = if is_running { "停止服务" } else { "启动服务" };
-        println!("  1. 进入对话    2. 详细状态    3. 编辑配置");
-        println!("  4. 查看日志    5. {}    6. 重启服务", toggle_label);
-        println!("  7. 检查更新    8. 卸载        9. AI 设置");
-        println!("  0. 退出        {}", paint("90", "(回车刷新)"));
+        println!("  1. 进入对话    2. 编辑配置    3. 查看日志");
+        println!("  4. {}    5. 检查更新    6. 卸载", toggle_label);
+        println!("  7. AI 设置     0. 退出        {}", paint("90", "(回车刷新)"));
 
         let Some(choice) = prompt_line("请选择> ")? else {
             return Ok(());
@@ -2382,13 +2352,9 @@ async fn main_menu() -> Result<()> {
         }
         let res = match choice.as_str() {
             "1" => chat_console().await,
-            "2" => {
-                print_once();
-                Ok(())
-            }
-            "3" => edit_config_menu(),
-            "4" => follow_logs(),
-            "5" => {
+            "2" => edit_config_menu(),
+            "3" => follow_logs(),
+            "4" => {
                 let act = if is_running { "stop" } else { "start" };
                 let r = run_systemctl(act);
                 if r.is_ok() {
@@ -2396,16 +2362,9 @@ async fn main_menu() -> Result<()> {
                 }
                 r
             }
-            "6" => {
-                let r = run_systemctl("restart");
-                if r.is_ok() {
-                    println!("服务已重启。");
-                }
-                r
-            }
-            "7" => update_menu().await,
-            "8" => uninstall_menu(),
-            "9" | "ai" | "AI" => ai_menu().await,
+            "5" => update_menu().await,
+            "6" => uninstall_menu(),
+            "7" | "ai" | "AI" => ai_menu().await,
             _ => {
                 println!("无效选项。");
                 Ok(())
@@ -2421,13 +2380,13 @@ fn print_help() {
     println!("mcbot {} — 高性能离线 Minecraft 挂机机器人 (协议 770-775 / 1.21.5~26.1)", APP_VERSION);
     println!();
     println!("用法:");
-    println!("  mcbot                  进入交互式主菜单");
-    println!("  mcbot once | status    单次打印详细状态面板");
+    println!("  mcbot                  进入交互式主菜单（直接展示详细状态）");
+    println!("  mcbot once | status    单次打印状态面板");
     println!("  mcbot watch            实时刷新状态面板（按 q 退出）");
     println!("  mcbot say <内容>       在游戏聊天栏发言");
     println!("  mcbot command <指令>   发送 Minecraft 指令（如 mcbot command list）");
     println!("  mcbot chat             进入持续交互聊天/指令控制台");
-    println!("  mcbot ai               直接进入 9. AI 设置菜单");
+    println!("  mcbot ai               直接进入 AI 设置菜单");
     println!("  mcbot start|stop|restart  控制 systemd 服务");
     println!("  mcbot logs             实时跟踪 journalctl 服务日志");
     println!("  mcbot update           检查 GitHub 最新 Release 并原地更新");

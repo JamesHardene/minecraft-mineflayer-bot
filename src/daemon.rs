@@ -18,12 +18,69 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::sleep;
 
 #[cfg(unix)]
 const CONTROL_LINE_LIMIT: usize = 8192;
 const AI_TOOL_CAPABILITY_TTL: Duration = Duration::from_secs(30 * 60);
+const AI_QUEUE_NOTICE_DELAY: Duration = Duration::from_millis(1000);
+const AI_QUEUE_WAIT_MAX_MS: u64 = 15_000;
+const AI_GLOBAL_CHAT_MIN_INTERVAL_MS: u64 = 350;
+const AI_GLOBAL_CHAT_MAX_INTERVAL_MS: u64 = 2000;
+
+fn global_ai_chat_interval(chunk_delay_ms: u64) -> Duration {
+    Duration::from_millis(
+        chunk_delay_ms.clamp(AI_GLOBAL_CHAT_MIN_INTERVAL_MS, AI_GLOBAL_CHAT_MAX_INTERVAL_MS),
+    )
+}
+
+struct GlobalChatPacer {
+    min_interval: Duration,
+    last_sent: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl GlobalChatPacer {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_sent: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn run_paced<F, Fut, T>(&self, stopping: &AtomicBool, send_fn: F) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut last = self.last_sent.lock().await;
+        if stopping.load(Ordering::Acquire) {
+            bail!("bot is stopping");
+        }
+        if let Some(prev) = *last {
+            let wait = self.min_interval.saturating_sub(prev.elapsed());
+            if !wait.is_zero() {
+                sleep(wait).await;
+            }
+        }
+        if stopping.load(Ordering::Acquire) {
+            bail!("bot is stopping");
+        }
+        let res = send_fn().await;
+        if res.is_ok() {
+            *last = Some(Instant::now());
+        }
+        res
+    }
+}
+
+fn max_ai_queue_waiters(max_concurrent: usize) -> usize {
+    max_concurrent.saturating_mul(2).clamp(4, 16)
+}
+
+fn ai_queue_wait_timeout(ai_timeout_ms: u64) -> Duration {
+    Duration::from_millis(ai_timeout_ms.clamp(3_000, AI_QUEUE_WAIT_MAX_MS))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PositionState {
@@ -129,13 +186,55 @@ struct CachedToolCapability {
     updated_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct PendingFollowup {
+    sender: String,
+    content: String,
+    noticed: bool,
+}
+
+fn stash_pending_followup(
+    pending: &mut HashMap<String, PendingFollowup>,
+    player_key: &str,
+    sender: &str,
+    content: &str,
+) -> bool {
+    const MAX_PENDING_CHARS: usize = 300;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(existing) = pending.get_mut(player_key) {
+        existing.sender = sender.to_string();
+        let combined = format!("{}；{}", existing.content, trimmed);
+        existing.content = combined.chars().take(MAX_PENDING_CHARS).collect();
+        if existing.noticed {
+            false
+        } else {
+            existing.noticed = true;
+            true
+        }
+    } else {
+        pending.insert(
+            player_key.to_string(),
+            PendingFollowup {
+                sender: sender.to_string(),
+                content: trimmed.chars().take(MAX_PENDING_CHARS).collect(),
+                noticed: true,
+            },
+        );
+        true
+    }
+}
+
 struct AiRuntimeState {
     histories: HashMap<String, PlayerAiHistory>,
     last_reply_at: HashMap<String, Instant>,
     in_flight_players: HashSet<String>,
+    pending_followups: HashMap<String, PendingFollowup>,
     global_request_times: VecDeque<Instant>,
     tool_cap_cache: HashMap<String, CachedToolCapability>,
-    active_requests: usize,
+    queued_requests: usize,
     latencies: VecDeque<u64>,
 }
 
@@ -145,9 +244,10 @@ impl AiRuntimeState {
             histories: HashMap::new(),
             last_reply_at: HashMap::new(),
             in_flight_players: HashSet::new(),
+            pending_followups: HashMap::new(),
             global_request_times: VecDeque::new(),
             tool_cap_cache: HashMap::new(),
-            active_requests: 0,
+            queued_requests: 0,
             latencies: VecDeque::new(),
         }
     }
@@ -223,6 +323,8 @@ struct SharedDaemon {
     active_cmd_tx: RwLock<Option<mpsc::Sender<McCommand>>>,
     event_broadcast: broadcast::Sender<Value>,
     ai_state: Mutex<AiRuntimeState>,
+    ai_semaphore: Arc<Semaphore>,
+    ai_chat_pacer: GlobalChatPacer,
     bot_yaw_pitch: Mutex<(f32, f32)>,
 }
 
@@ -311,6 +413,12 @@ impl SharedDaemon {
         } else {
             bail!("bot is not connected");
         }
+    }
+
+    async fn send_ai_chat(&self, text: String) -> Result<()> {
+        self.ai_chat_pacer
+            .run_paced(&self.stopping, || self.send_mc_chat(text))
+            .await
     }
 
     #[cfg(unix)]
@@ -431,7 +539,7 @@ impl ThinkingNotifier {
                 "{} {} 我想想",
                 me.shared.cfg.ai_reply_command, me.sender
             );
-            match me.shared.send_mc_chat(cmd).await {
+            match me.shared.send_ai_chat(cmd).await {
                 Ok(()) => {
                     log_json(
                         &me.shared.redactor,
@@ -456,11 +564,125 @@ impl ThinkingNotifier {
         }));
     }
 
+    fn mark_pre_notified(&self, sent_at: Instant) {
+        self.sent.store(true, Ordering::Release);
+        *self.sent_at.lock().unwrap() = Some(sent_at);
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(h) = self.timer_handle.lock().unwrap().take() {
             h.abort();
         }
+    }
+}
+
+struct InFlightGuard {
+    shared: Arc<SharedDaemon>,
+    player_key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut st = self.shared.ai_state.lock().unwrap();
+        st.in_flight_players.remove(&self.player_key);
+        st.pending_followups.remove(&self.player_key);
+    }
+}
+
+struct QueueWaitGuard {
+    shared: Arc<SharedDaemon>,
+    active: bool,
+}
+
+impl QueueWaitGuard {
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut st = self.shared.ai_state.lock().unwrap();
+            st.queued_requests = st.queued_requests.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for QueueWaitGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+enum QueueAcquireOutcome {
+    Acquired {
+        permit: OwnedSemaphorePermit,
+        notice_sent_at: Option<Instant>,
+    },
+    TimedOut {
+        notice_sent_at: Option<Instant>,
+    },
+    Stopped,
+}
+
+async fn acquire_ai_slot_with_queue<F, Fut>(
+    semaphore: Arc<Semaphore>,
+    notice_delay: Duration,
+    wait_timeout: Duration,
+    stopping: &AtomicBool,
+    send_notice: F,
+) -> QueueAcquireOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if stopping.load(Ordering::Acquire) {
+        return QueueAcquireOutcome::Stopped;
+    }
+
+    let first_wait = notice_delay.min(wait_timeout);
+    let acquire = semaphore.acquire_owned();
+    tokio::pin!(acquire);
+
+    match tokio::time::timeout(first_wait, &mut acquire).await {
+        Ok(Ok(permit)) => {
+            if stopping.load(Ordering::Acquire) {
+                return QueueAcquireOutcome::Stopped;
+            }
+            return QueueAcquireOutcome::Acquired {
+                permit,
+                notice_sent_at: None,
+            };
+        }
+        Ok(Err(_)) => return QueueAcquireOutcome::Stopped,
+        Err(_) => {}
+    }
+
+    if stopping.load(Ordering::Acquire) {
+        return QueueAcquireOutcome::Stopped;
+    }
+
+    let notice_sent_at = if send_notice().await {
+        Some(Instant::now())
+    } else {
+        None
+    };
+
+    let remaining = wait_timeout.saturating_sub(first_wait);
+    if remaining.is_zero() {
+        return QueueAcquireOutcome::TimedOut { notice_sent_at };
+    }
+
+    match tokio::time::timeout(remaining, &mut acquire).await {
+        Ok(Ok(permit)) => {
+            if stopping.load(Ordering::Acquire) {
+                QueueAcquireOutcome::Stopped
+            } else {
+                QueueAcquireOutcome::Acquired {
+                    permit,
+                    notice_sent_at,
+                }
+            }
+        }
+        Ok(Err(_)) => QueueAcquireOutcome::Stopped,
+        Err(_) => QueueAcquireOutcome::TimedOut { notice_sent_at },
     }
 }
 
@@ -503,43 +725,114 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
     }
 
     let now = Instant::now();
-    {
+    let max_queue = max_ai_queue_waiters(shared.cfg.ai_max_concurrent);
+    let (immediate_permit, queue_position, queue_full, stashed_notice) = {
         let mut st = shared.ai_state.lock().unwrap();
         if st.in_flight_players.contains(&player_key) {
-            return;
-        }
-        if shared.cfg.ai_cooldown_ms > 0 {
-            if let Some(&last_at) = st.last_reply_at.get(&player_key) {
-                if now.duration_since(last_at) < Duration::from_millis(shared.cfg.ai_cooldown_ms) {
-                    return;
+            let should_notice = stash_pending_followup(
+                &mut st.pending_followups,
+                &player_key,
+                &whisper.sender,
+                &whisper.content,
+            );
+            (None, 0, false, Some(should_notice))
+        } else {
+            if shared.cfg.ai_cooldown_ms > 0 {
+                if let Some(&last_at) = st.last_reply_at.get(&player_key) {
+                    if now.duration_since(last_at) < Duration::from_millis(shared.cfg.ai_cooldown_ms) {
+                        return;
+                    }
                 }
             }
+            if let Some(reason) =
+                st.check_global_rate_limit(shared.cfg.ai_max_rpm, shared.cfg.ai_max_rph)
+            {
+                log_json(
+                    &shared.redactor,
+                    "warn",
+                    "ai whisper skipped due to global rate limit",
+                    json!({ "sender": whisper.sender, "reason": reason }),
+                );
+                return;
+            }
+
+            let permit = Arc::clone(&shared.ai_semaphore).try_acquire_owned().ok();
+            if permit.is_none() && st.queued_requests >= max_queue {
+                st.last_reply_at
+                    .retain(|_, t| t.elapsed() < Duration::from_millis(shared.cfg.ai_cooldown_ms));
+                st.last_reply_at.insert(player_key.clone(), now);
+                (None, st.queued_requests, true, None)
+            } else {
+                st.in_flight_players.insert(player_key.clone());
+                st.last_reply_at
+                    .retain(|_, t| t.elapsed() < Duration::from_millis(shared.cfg.ai_cooldown_ms));
+                st.last_reply_at.insert(player_key.clone(), now);
+                st.global_request_times.push_back(now);
+                let qpos = if permit.is_none() {
+                    st.queued_requests += 1;
+                    st.queued_requests
+                } else {
+                    0
+                };
+                (permit, qpos, false, None)
+            }
         }
-        if st.active_requests >= shared.cfg.ai_max_concurrent {
-            log_json(
-                &shared.redactor,
-                "warn",
-                "ai whisper skipped due to concurrency limit",
-                json!({ "sender": whisper.sender, "limit": shared.cfg.ai_max_concurrent }),
+    };
+
+    if let Some(should_notice) = stashed_notice {
+        let preview: String = whisper.content.chars().take(120).collect();
+        log_json(
+            &shared.redactor,
+            "info",
+            "ai followup stashed while previous reply in flight",
+            json!({
+                "sender": whisper.sender,
+                "content": preview,
+                "noticeSent": should_notice
+            }),
+        );
+        if should_notice {
+            let shared_notice = Arc::clone(&shared);
+            let sender_notice = whisper.sender.clone();
+            tokio::spawn(async move {
+                if shared_notice.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                let msg = format!(
+                    "{} {} 先等一下，我回完上一句马上接着回你。",
+                    shared_notice.cfg.ai_reply_command, sender_notice
+                );
+                let _ = shared_notice.send_ai_chat(msg).await;
+            });
+        }
+        return;
+    }
+
+    if queue_full {
+        log_json(
+            &shared.redactor,
+            "warn",
+            "ai whisper skipped due to full concurrency queue",
+            json!({
+                "sender": whisper.sender,
+                "limit": shared.cfg.ai_max_concurrent,
+                "queued": queue_position,
+                "maxQueue": max_queue
+            }),
+        );
+        let shared_busy = Arc::clone(&shared);
+        let sender_busy = whisper.sender.clone();
+        tokio::spawn(async move {
+            if shared_busy.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let msg = format!(
+                "{} {} 当前问的人较多，请稍后再问我吧。",
+                shared_busy.cfg.ai_reply_command, sender_busy
             );
-            return;
-        }
-        if let Some(reason) =
-            st.check_global_rate_limit(shared.cfg.ai_max_rpm, shared.cfg.ai_max_rph)
-        {
-            log_json(
-                &shared.redactor,
-                "warn",
-                "ai whisper skipped due to global rate limit",
-                json!({ "sender": whisper.sender, "reason": reason }),
-            );
-            return;
-        }
-        st.in_flight_players.insert(player_key.clone());
-        st.last_reply_at.retain(|_, t| t.elapsed() < Duration::from_millis(shared.cfg.ai_cooldown_ms));
-        st.last_reply_at.insert(player_key.clone(), now);
-        st.global_request_times.push_back(now);
-        st.active_requests += 1;
+            let _ = shared_busy.send_ai_chat(msg).await;
+        });
+        return;
     }
 
     let preview: String = whisper.content.chars().take(120).collect();
@@ -547,129 +840,312 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
         &shared.redactor,
         "info",
         "ai whisper detected",
-        json!({ "sender": whisper.sender, "content": preview }),
+        json!({
+            "sender": whisper.sender,
+            "content": preview,
+            "queued": queue_position > 0,
+            "queuePosition": queue_position
+        }),
     );
 
     tokio::spawn(async move {
-        let started = Instant::now();
-        let (tx, mut rx) = mpsc::channel(1);
-        let notifier = ThinkingNotifier::new(Arc::clone(&shared), whisper.sender.clone(), tx);
-        let prefix = format!("{} {} ", shared.cfg.ai_reply_command, whisper.sender);
-        let max_chunk = reply_limit(&shared, &whisper.sender);
-        let request = request_ai_reply(
-            Arc::clone(&shared),
-            whisper.sender.clone(),
-            whisper.content.clone(),
-            Arc::clone(&notifier),
-        );
-        tokio::pin!(request);
-        let mut early = None;
-        let mut first_ms = None;
-        let res = tokio::select! {
-            biased;
-            result = &mut request => result,
-            Some(part) = rx.recv() => {
-                notifier.cancel();
-                let can_send = notifier.sent_at.lock().unwrap().is_none_or(|t| t.elapsed() >= Duration::from_millis(shared.cfg.ai_chunk_delay_ms));
-                if can_send && !shared.stopping.load(Ordering::Acquire)
-                    && shared.send_mc_chat(format!("{}{}", prefix, part)).await.is_ok() {
-                    early = Some((part, Instant::now()));
-                    first_ms = Some(started.elapsed().as_millis() as u64);
-                }
-                request.await
-            }
+        let _in_flight_guard = InFlightGuard {
+            shared: Arc::clone(&shared),
+            player_key: player_key.clone(),
         };
-        {
-            let mut st = shared.ai_state.lock().unwrap();
-            st.active_requests = st.active_requests.saturating_sub(1);
-        }
-        notifier.cancel();
+        let mut current_sender = whisper.sender;
+        let mut current_content = whisper.content;
+        let mut current_permit = immediate_permit;
+        let mut current_queue_position = queue_position;
 
-        match res {
-            Ok((reply, protocol, fallback_used, wiki_titles, wiki_method)) => {
-                if !shared.stopping.load(Ordering::Acquire) {
-                    if notifier.sent.load(Ordering::Acquire) && shared.cfg.ai_chunk_delay_ms > 0 {
-                        let sent_at_opt = *notifier.sent_at.lock().unwrap();
-                        if let Some(sent_at) = sent_at_opt {
-                            let elapsed = sent_at.elapsed();
-                            let delay = Duration::from_millis(shared.cfg.ai_chunk_delay_ms);
-                            if elapsed < delay {
-                                sleep(delay - elapsed).await;
+        loop {
+            let mut queue_guard = QueueWaitGuard {
+                shared: Arc::clone(&shared),
+                active: current_permit.is_none(),
+            };
+            let started = Instant::now();
+            let mut queue_notice_sent_at = None;
+            let permit = match current_permit.take() {
+                Some(p) => p,
+                None => {
+                    let wait_timeout = ai_queue_wait_timeout(shared.cfg.ai_timeout_ms);
+                    let shared_notice = Arc::clone(&shared);
+                    let sender_notice = current_sender.clone();
+                    let qpos_notice = current_queue_position;
+                    let outcome = acquire_ai_slot_with_queue(
+                        Arc::clone(&shared.ai_semaphore),
+                        AI_QUEUE_NOTICE_DELAY,
+                        wait_timeout,
+                        &shared.stopping,
+                        move || async move {
+                            let cmd = format!(
+                                "{} {} 当前问的人较多，稍等一下",
+                                shared_notice.cfg.ai_reply_command, sender_notice
+                            );
+                            match shared_notice.send_ai_chat(cmd).await {
+                                Ok(()) => {
+                                    log_json(
+                                        &shared_notice.redactor,
+                                        "info",
+                                        "ai concurrency queue notice sent",
+                                        json!({
+                                            "sender": sender_notice,
+                                            "queuePosition": qpos_notice
+                                        }),
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    log_json(
+                                        &shared_notice.redactor,
+                                        "warn",
+                                        "ai concurrency queue notice failed",
+                                        json!({
+                                            "sender": sender_notice,
+                                            "error": e.to_string()
+                                        }),
+                                    );
+                                    false
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    queue_guard.release();
+
+                    match outcome {
+                        QueueAcquireOutcome::Acquired {
+                            permit,
+                            notice_sent_at,
+                        } => {
+                            queue_notice_sent_at = notice_sent_at;
+                            permit
+                        }
+                        QueueAcquireOutcome::TimedOut { notice_sent_at } => {
+                            log_json(
+                                &shared.redactor,
+                                "warn",
+                                "ai whisper timed out waiting in concurrency queue",
+                                json!({
+                                    "sender": current_sender,
+                                    "waitedMs": started.elapsed().as_millis() as u64,
+                                    "limit": shared.cfg.ai_max_concurrent
+                                }),
+                            );
+                            if !shared.stopping.load(Ordering::Acquire) {
+                                if let Some(sent_at) = notice_sent_at {
+                                    let delay = Duration::from_millis(shared.cfg.ai_chunk_delay_ms);
+                                    sleep(delay.saturating_sub(sent_at.elapsed())).await;
+                                }
+                                let msg = format!(
+                                    "{} {} 抱歉，当前问的人较多，排队超时了，可以稍后再问我一次。",
+                                    shared.cfg.ai_reply_command, current_sender
+                                );
+                                let _ = shared.send_ai_chat(msg).await;
+                            }
+                            break;
+                        }
+                        QueueAcquireOutcome::Stopped => break,
+                    }
+                }
+            };
+
+            let (tx, mut rx) = mpsc::channel(1);
+            let notifier = ThinkingNotifier::new(Arc::clone(&shared), current_sender.clone(), tx);
+            if let Some(sent_at) = queue_notice_sent_at {
+                notifier.mark_pre_notified(sent_at);
+            }
+            let prefix = format!("{} {} ", shared.cfg.ai_reply_command, current_sender);
+            let max_chunk = reply_limit(&shared, &current_sender);
+            let request = request_ai_reply(
+                Arc::clone(&shared),
+                current_sender.clone(),
+                current_content.clone(),
+                Arc::clone(&notifier),
+            );
+            tokio::pin!(request);
+            let mut early = None;
+            let mut first_ms = None;
+            let res = tokio::select! {
+                biased;
+                result = &mut request => result,
+                Some(part) = rx.recv() => {
+                    notifier.cancel();
+                    let can_send = notifier.sent_at.lock().unwrap().is_none_or(|t| t.elapsed() >= Duration::from_millis(shared.cfg.ai_chunk_delay_ms));
+                    if can_send && !shared.stopping.load(Ordering::Acquire)
+                        && shared.send_ai_chat(format!("{}{}", prefix, part)).await.is_ok() {
+                        early = Some((part, Instant::now()));
+                        first_ms = Some(started.elapsed().as_millis() as u64);
+                    }
+                    request.await
+                }
+            };
+            drop(permit);
+            notifier.cancel();
+
+            match res {
+                Ok((reply, protocol, fallback_used, wiki_titles, wiki_method)) => {
+                    if !shared.stopping.load(Ordering::Acquire) {
+                        if notifier.sent.load(Ordering::Acquire) && shared.cfg.ai_chunk_delay_ms > 0 {
+                            let sent_at_opt = *notifier.sent_at.lock().unwrap();
+                            if let Some(sent_at) = sent_at_opt {
+                                let elapsed = sent_at.elapsed();
+                                let delay = Duration::from_millis(shared.cfg.ai_chunk_delay_ms);
+                                if elapsed < delay {
+                                    sleep(delay - elapsed).await;
+                                }
+                            }
+                        }
+                        let chunks = split_reply_chunks(&reply, max_chunk, shared.cfg.ai_max_chunks);
+                        let skip = usize::from(early.as_ref().is_some_and(|(part, _)| chunks.first() == Some(part)));
+                        let mut last = early.map(|(_, t)| t);
+                        let mut sent = skip;
+                        for chunk in chunks.iter().skip(skip) {
+                            if let Some(at) = last {
+                                sleep(Duration::from_millis(shared.cfg.ai_chunk_delay_ms).saturating_sub(at.elapsed())).await;
+                            }
+                            if shared.stopping.load(Ordering::Acquire) { break; }
+                            if let Err(err) = shared.send_ai_chat(format!("{}{}", prefix, chunk)).await {
+                                log_json(&shared.redactor, "warn", "ai chat delivery failed", json!({"error":err.to_string()}));
+                                break;
+                            }
+                            last = Some(Instant::now());
+                            sent += 1;
+                            first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+                        }
+                        if let Some(first_ms) = first_ms {
+                            let (p50, p95) = {
+                                let mut st = shared.ai_state.lock().unwrap();
+                                if st.latencies.len() == 100 { st.latencies.pop_front(); }
+                                st.latencies.push_back(first_ms);
+                                let mut times = st.latencies.iter().copied().collect::<Vec<_>>();
+                                times.sort_unstable();
+                                (times[(times.len()-1)/2], times[(times.len()*95).div_ceil(100)-1])
+                            };
+                            let reply_preview: String = reply.chars().take(160).collect();
+                            log_json(
+                                &shared.redactor,
+                                "info",
+                                "ai whisper reply sent",
+                                json!({
+                                    "sender": current_sender,
+                                    "command": shared.cfg.ai_reply_command,
+                                    "protocol": protocol,
+                                    "fallbackUsed": fallback_used,
+                                    "wikiMethod": wiki_method,
+                                    "wikiTitles": wiki_titles,
+                                    "wikiLookups": notifier.count.load(Ordering::Acquire),
+                                    "wikiThinkingSent": notifier.sent.load(Ordering::Acquire),
+                                    "chunks": sent, "firstQueuedMs":first_ms, "p50Ms":p50, "p95Ms":p95,
+                                    "reply": reply_preview
+                                }),
+                            );
+                        }
+                    }
+                }
+                Err((err_msg, is_timeout)) => {
+                    log_json(
+                        &shared.redactor,
+                        "warn",
+                        "ai whisper reply failed",
+                        json!({
+                            "sender": current_sender,
+                            "isTimeout": is_timeout,
+                            "error": err_msg
+                        }),
+                    );
+                    if early.is_none() && is_timeout && !shared.stopping.load(Ordering::Acquire) {
+                        let msg = format!(
+                            "{} {} 抱歉，刚才查询思考超时了，可以稍后再问我一次。",
+                            shared.cfg.ai_reply_command, current_sender
+                        );
+                        let _ = shared.send_ai_chat(msg).await;
+                    }
+                }
+            }
+
+            if shared.stopping.load(Ordering::Acquire) {
+                break;
+            }
+
+            let next_turn = {
+                let mut st = shared.ai_state.lock().unwrap();
+                match st.pending_followups.remove(&player_key) {
+                    None => None,
+                    Some(followup) => {
+                        if let Some(reason) = st.check_global_rate_limit(
+                            shared.cfg.ai_max_rpm,
+                            shared.cfg.ai_max_rph,
+                        ) {
+                            log_json(
+                                &shared.redactor,
+                                "warn",
+                                "ai stashed followup skipped due to global rate limit",
+                                json!({ "sender": followup.sender, "reason": reason }),
+                            );
+                            None
+                        } else {
+                            let permit = Arc::clone(&shared.ai_semaphore).try_acquire_owned().ok();
+                            if permit.is_none() && st.queued_requests >= max_queue {
+                                log_json(
+                                    &shared.redactor,
+                                    "warn",
+                                    "ai stashed followup skipped due to full concurrency queue",
+                                    json!({
+                                        "sender": followup.sender,
+                                        "limit": shared.cfg.ai_max_concurrent,
+                                        "queued": st.queued_requests,
+                                        "maxQueue": max_queue
+                                    }),
+                                );
+                                Some(Err(followup.sender))
+                            } else {
+                                let now = Instant::now();
+                                st.last_reply_at.insert(player_key.clone(), now);
+                                st.global_request_times.push_back(now);
+                                let qpos = if permit.is_none() {
+                                    st.queued_requests += 1;
+                                    st.queued_requests
+                                } else {
+                                    0
+                                };
+                                Some(Ok((followup, permit, qpos)))
                             }
                         }
                     }
-                    let chunks = split_reply_chunks(&reply, max_chunk, shared.cfg.ai_max_chunks);
-                    let skip = usize::from(early.as_ref().is_some_and(|(part, _)| chunks.first() == Some(part)));
-                    let mut last = early.map(|(_, t)| t);
-                    let mut sent = skip;
-                    for chunk in chunks.iter().skip(skip) {
-                        if let Some(at) = last {
-                            sleep(Duration::from_millis(shared.cfg.ai_chunk_delay_ms).saturating_sub(at.elapsed())).await;
-                        }
-                        if shared.stopping.load(Ordering::Acquire) { break; }
-                        if let Err(err) = shared.send_mc_chat(format!("{}{}", prefix, chunk)).await {
-                            log_json(&shared.redactor, "warn", "ai chat delivery failed", json!({"error":err.to_string()}));
-                            break;
-                        }
-                        last = Some(Instant::now());
-                        sent += 1;
-                        first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
-                    }
-                    let Some(first_ms) = first_ms else {
-                        shared.ai_state.lock().unwrap().in_flight_players.remove(&player_key);
-                        return;
-                    };
-                    let (p50, p95) = {
-                        let mut st = shared.ai_state.lock().unwrap();
-                        if st.latencies.len() == 100 { st.latencies.pop_front(); }
-                        st.latencies.push_back(first_ms);
-                        let mut times = st.latencies.iter().copied().collect::<Vec<_>>();
-                        times.sort_unstable();
-                        (times[(times.len()-1)/2], times[(times.len()*95).div_ceil(100)-1])
-                    };
-                    let reply_preview: String = reply.chars().take(160).collect();
+                }
+            };
+
+            match next_turn {
+                None => break,
+                Some(Err(sender_busy)) => {
+                    let msg = format!(
+                        "{} {} 当前问的人较多，请稍后再问我吧。",
+                        shared.cfg.ai_reply_command, sender_busy
+                    );
+                    let _ = shared.send_ai_chat(msg).await;
+                    break;
+                }
+                Some(Ok((followup, permit, qpos))) => {
+                    let preview: String = followup.content.chars().take(120).collect();
                     log_json(
                         &shared.redactor,
                         "info",
-                        "ai whisper reply sent",
+                        "ai stashed followup dequeued",
                         json!({
-                            "sender": whisper.sender,
-                            "command": shared.cfg.ai_reply_command,
-                            "protocol": protocol,
-                            "fallbackUsed": fallback_used,
-                            "wikiMethod": wiki_method,
-                            "wikiTitles": wiki_titles,
-                            "wikiLookups": notifier.count.load(Ordering::Acquire),
-                            "wikiThinkingSent": notifier.sent.load(Ordering::Acquire),
-                            "chunks": sent, "firstQueuedMs":first_ms, "p50Ms":p50, "p95Ms":p95,
-                            "reply": reply_preview
+                            "sender": followup.sender,
+                            "content": preview,
+                            "queued": qpos > 0,
+                            "queuePosition": qpos
                         }),
                     );
-                }
-            }
-            Err((err_msg, is_timeout)) => {
-                log_json(
-                    &shared.redactor,
-                    "warn",
-                    "ai whisper reply failed",
-                    json!({
-                        "sender": whisper.sender,
-                        "isTimeout": is_timeout,
-                        "error": err_msg
-                    }),
-                );
-                if early.is_none() && is_timeout && !shared.stopping.load(Ordering::Acquire) {
-                    let msg = format!(
-                        "{} {} 抱歉，刚才查询思考超时了，可以稍后再问我一次。",
-                        shared.cfg.ai_reply_command, whisper.sender
-                    );
-                    let _ = shared.send_mc_chat(msg).await;
+                    current_sender = followup.sender;
+                    current_content = followup.content;
+                    current_permit = permit;
+                    current_queue_position = qpos;
                 }
             }
         }
-
-        let mut st = shared.ai_state.lock().unwrap();
-        st.in_flight_players.remove(&player_key);
     });
 }
 
@@ -1451,6 +1927,8 @@ pub async fn run_daemon() -> Result<()> {
     let redactor = Redactor::from_config(&cfg);
     let (event_tx, _) = broadcast::channel::<Value>(256);
 
+    let ai_max_concurrent = cfg.ai_max_concurrent.max(1);
+    let ai_chat_interval = global_ai_chat_interval(cfg.ai_chunk_delay_ms);
     let shared = Arc::new(SharedDaemon {
         status: RwLock::new(BotStatus::new(&cfg)),
         cfg,
@@ -1463,6 +1941,8 @@ pub async fn run_daemon() -> Result<()> {
         active_cmd_tx: RwLock::new(None),
         event_broadcast: event_tx,
         ai_state: Mutex::new(AiRuntimeState::new()),
+        ai_semaphore: Arc::new(Semaphore::new(ai_max_concurrent)),
+        ai_chat_pacer: GlobalChatPacer::new(ai_chat_interval),
         bot_yaw_pitch: Mutex::new((0.0, 0.0)),
     });
 
@@ -1921,3 +2401,167 @@ async fn wait_shutdown_signal() {
 
 #[allow(dead_code)]
 fn _assert_path_exists(_p: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn queue_limits_and_timeout_bounds_are_sane() {
+        assert_eq!(max_ai_queue_waiters(1), 4);
+        assert_eq!(max_ai_queue_waiters(3), 6);
+        assert_eq!(max_ai_queue_waiters(6), 12);
+        assert_eq!(max_ai_queue_waiters(20), 16);
+        assert_eq!(ai_queue_wait_timeout(1_000), Duration::from_millis(3_000));
+        assert_eq!(ai_queue_wait_timeout(10_000), Duration::from_millis(10_000));
+        assert_eq!(ai_queue_wait_timeout(60_000), Duration::from_millis(15_000));
+    }
+
+    #[tokio::test]
+    async fn queue_acquires_silently_when_slot_frees_quickly() {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let stopping = AtomicBool::new(false);
+        let noticed = Arc::new(AtomicUsize::new(0));
+        let noticed_cb = Arc::clone(&noticed);
+
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(25)).await;
+            drop(permit);
+        });
+
+        let outcome = acquire_ai_slot_with_queue(
+            Arc::clone(&sem),
+            Duration::from_millis(120),
+            Duration::from_millis(500),
+            &stopping,
+            move || async move {
+                noticed_cb.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            QueueAcquireOutcome::Acquired {
+                notice_sent_at: None,
+                ..
+            }
+        ));
+        assert_eq!(noticed.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_sends_busy_notice_then_acquires_slot() {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let stopping = AtomicBool::new(false);
+        let noticed = Arc::new(AtomicUsize::new(0));
+        let noticed_cb = Arc::clone(&noticed);
+
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(80)).await;
+            drop(permit);
+        });
+
+        let outcome = acquire_ai_slot_with_queue(
+            Arc::clone(&sem),
+            Duration::from_millis(25),
+            Duration::from_millis(500),
+            &stopping,
+            move || async move {
+                noticed_cb.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            QueueAcquireOutcome::Acquired {
+                notice_sent_at: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(noticed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn global_chat_pacer_enforces_min_interval_across_tasks() {
+        let pacer = Arc::new(GlobalChatPacer::new(Duration::from_millis(45)));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let p = Arc::clone(&pacer);
+            let s = Arc::clone(&stopping);
+            let st = Arc::clone(&stamps);
+            handles.push(tokio::spawn(async move {
+                p.run_paced(&s, || async {
+                    st.lock().unwrap().push(Instant::now());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let times = stamps.lock().unwrap();
+        assert_eq!(times.len(), 3);
+        assert!(times[1].duration_since(times[0]) >= Duration::from_millis(35));
+        assert!(times[2].duration_since(times[1]) >= Duration::from_millis(35));
+    }
+
+    #[test]
+    fn global_chat_interval_clamps_safely() {
+        assert_eq!(global_ai_chat_interval(0), Duration::from_millis(350));
+        assert_eq!(global_ai_chat_interval(800), Duration::from_millis(800));
+        assert_eq!(global_ai_chat_interval(5000), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn pending_followup_stashes_once_and_merges_without_renotifying() {
+        let mut pending = HashMap::new();
+        assert!(stash_pending_followup(&mut pending, "alice", "Alice", "信标怎么做"));
+        assert!(!stash_pending_followup(&mut pending, "alice", "Alice", "需要多少铁块"));
+        let item = pending.remove("alice").unwrap();
+        assert_eq!(item.sender, "Alice");
+        assert_eq!(item.content, "信标怎么做；需要多少铁块");
+        assert!(item.noticed);
+    }
+
+    #[tokio::test]
+    async fn queue_times_out_after_busy_notice() {
+        let sem = Arc::new(Semaphore::new(1));
+        let _permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let stopping = AtomicBool::new(false);
+        let noticed = Arc::new(AtomicUsize::new(0));
+        let noticed_cb = Arc::clone(&noticed);
+
+        let outcome = acquire_ai_slot_with_queue(
+            Arc::clone(&sem),
+            Duration::from_millis(20),
+            Duration::from_millis(70),
+            &stopping,
+            move || async move {
+                noticed_cb.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            QueueAcquireOutcome::TimedOut {
+                notice_sent_at: Some(_)
+            }
+        ));
+        assert_eq!(noticed.load(Ordering::SeqCst), 1);
+    }
+}

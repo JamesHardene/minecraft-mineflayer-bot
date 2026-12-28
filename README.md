@@ -46,7 +46,7 @@ sudo ./install-minecraft-bot-bootstrap.sh
 
 ```bash
 # 固定安装指定 Release
-sudo MCBOT_RELEASE_TAG=v2.0.1 ./install-minecraft-bot-bootstrap.sh
+sudo MCBOT_RELEASE_TAG=v2.0.2 ./install-minecraft-bot-bootstrap.sh
 
 # 非交互环境变量安装（密码建议交互输入，自动化时请使用短生命周期环境变量）
 sudo env \
@@ -99,25 +99,24 @@ sudo ./install-minecraft-bot.sh \
 
 ## `mcbot` 终端面板与命令
 
-直接运行 `mcbot` 进入交互式主菜单（顶部显示当前版本号、在线状态、服务器地址、延迟与可见人数，回车刷新，`0`/`q`/`Ctrl+C` 退出）：
+直接运行 `mcbot` 进入交互式主菜单（顶部直接展示当前版本号、服务状态及完整运行状态信息，回车刷新，`0`/`q`/`Ctrl+C` 退出）：
 
 ```text
-  1. 进入对话    2. 详细状态    3. 编辑配置
-  4. 查看日志    5. 停止服务    6. 重启服务
-  7. 检查更新    8. 卸载        9. AI 设置
-  0. 退出        (回车刷新)
+  1. 进入对话    2. 编辑配置    3. 查看日志
+  4. 停止服务    5. 检查更新    6. 卸载
+  7. AI 设置     0. 退出        (回车刷新)
 ```
 
 ### 命令行快捷用法
 
 ```bash
-mcbot                  # 进入交互式主菜单
-mcbot once             # 单次打印详细状态面板（等同 mcbot status）
+mcbot                  # 进入交互式主菜单（直接展示详细状态）
+mcbot once             # 单次打印状态面板（等同 mcbot status）
 mcbot watch            # 实时刷新状态面板（按 q 退出）
 mcbot say "大家好"      # 在游戏聊天栏发言
 mcbot command list     # 发送 Minecraft 指令 /list
 mcbot chat             # 进入持续交互聊天/指令控制台（固定 UTC+8 时间戳，:status / :help / :quit）
-mcbot ai               # 直接进入 9. AI 设置菜单
+mcbot ai               # 直接进入 AI 设置菜单
 mcbot start|stop|restart  # 控制 systemd 服务
 mcbot logs             # 实时跟踪 journalctl 服务日志
 mcbot update           # 检查 GitHub 最新 Release 并原地更新
@@ -125,7 +124,7 @@ mcbot version          # 查看当前安装版本
 mcbot help             # 查看命令帮助
 ```
 
-- **菜单 3（编辑配置）**：按编号点选修改，未保存项会以黄色 `*` 标出；默认显示常用连接/登录项，按 `a` 展开/收起高级项，按 `s` 原子保存并自动重启服务。密码输入不回显，输入 `CLEAR` 可清除。
+- **菜单 2（编辑配置）**：按编号点选修改，未保存项会以黄色 `*` 标出；默认显示常用连接/登录项，按 `a` 展开/收起高级项，按 `s` 原子保存并自动重启服务。密码输入不回显，输入 `CLEAR` 可清除。
 - **菜单 1 / `mcbot chat`**：普通文本作为聊天发送，以 `/` 开头的内容作为 Minecraft 指令发送；所有控制命令仅通过本机 Unix Socket 发送给守护进程，不会在宿主机 shell 执行。
 
 ---
@@ -206,7 +205,7 @@ sudo MCBOT_REPROBE_NETWORK=1 /usr/local/sbin/mcbot-update
 sudo ./install-minecraft-bot.sh --reprobe-network
 ```
 
-- **卸载**：推荐使用 `mcbot` 主菜单 **`8. 卸载`**（输入 `UNINSTALL` 确认），或直接运行：
+- **卸载**：推荐使用 `mcbot` 主菜单 **`6. 卸载`**（输入 `UNINSTALL` 确认），或直接运行：
 
 ```bash
 sudo /usr/local/sbin/mcbot-uninstall
@@ -220,3 +219,10 @@ sudo /usr/local/sbin/mcbot-uninstall
 - AI 菜单 `t` 测试短回答，`tt` 测试长回答，显示响应头、首个 SSE 数据块、首字和文本事件数。`k` 显示当前进程的 Wiki 缓存及网络请求次数。
 - Wiki 超时覆盖整次查询。主词条正文返回后，其他词条最多再等 900 毫秒，且不超过查询总时限。超时可能使参考资料减少。
 - 日志中 `firstQueuedMs` 从处理私信到首段进入发送队列为止，P50 和 P95 统计最近最多 100 条成功入队的回复，不含服务器投递时间。模型计时按最终 HTTP 请求记录。
+
+## v2.0.2 并发排队与界面精简
+
+- **AI 超并发短暂排队**：达到 `MC_AI_MAX_CONCURRENT` 上限时不再直接丢弃，改为 FIFO 公平排队（等待队列上限 `2×并发`，范围 4–16，最长等待 15 秒）；等待超过 1 秒自动提示「当前问的人较多，稍等一下」，队满或超时自动回复提示。
+- **单人处理中连发暂存**：同一玩家在上一句尚未回复完成时继续发私信，会暂存并自动合并追问（首次回复「先等一下，我回完上一句马上接着回你。」），待上一句发完后自动带上下文接着回复。
+- **全局 `/m` 发信节流**：所有 AI 私信回复与提示通过全局发信节流器按最小间隔（复用分段间隔并限制在 350–2000 ms）串行发送，避免多人同时回包触发服务器反刷屏踢出。
+- **主界面精简**：主菜单顶部直接展示完整运行状态信息，移除「详细状态」与「重启服务」菜单项（命令行 `mcbot once`/`status`/`watch`/`restart` 保持兼容）。
