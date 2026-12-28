@@ -1,5 +1,5 @@
 [Unit]
-Description=Mineflayer Minecraft idle bot
+Description=Minecraft idle bot (Rust v2, offline-only, protocol 770-775)
 Wants=network-online.target
 After=network-online.target
 
@@ -8,7 +8,6 @@ Type=simple
 User=minecraft-bot
 Group=minecraft-bot
 WorkingDirectory=/opt/minecraft-bot
-Environment=NODE_ENV=production
 Environment=MC_LOGIN_DELAY_SECONDS=3
 Environment=MC_LOGIN_COMMAND=/l
 EnvironmentFile=-/etc/minecraft-bot/minecraft-bot.env
@@ -17,10 +16,9 @@ Environment=MCBOT_DATA_DIR=/var/lib/minecraft-bot
 Environment=MCBOT_STATUS_FILE=/var/lib/minecraft-bot/status.json
 Environment=MCBOT_CONTROL_SOCKET=/run/minecraft-bot/control.sock
 Environment=MCBOT_SERVICE_NAME=minecraft-bot.service
-Environment=MC_PROFILES_FOLDER=/var/lib/minecraft-bot/auth
 RuntimeDirectory=minecraft-bot
 RuntimeDirectoryMode=0770
-ExecStart=/usr/bin/node /opt/minecraft-bot/src/bot.js
+ExecStart=/opt/minecraft-bot/mcbot daemon
 Restart=always
 RestartSec=15
 TimeoutStopSec=30

@@ -1,0 +1,35 @@
+[package]
+name = "mcbot"
+version = "2.0.0"
+edition = "2021"
+description = "High-performance offline-only Minecraft idle bot (protocol 770-775) with AI whisper replies and zh.minecraft.wiki lookup"
+
+[[bin]]
+name = "mcbot"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["clock"] }
+crossterm = "0.28"
+flate2 = "1.0"
+futures-util = "0.3"
+md-5 = "0.10"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "brotli", "deflate", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "signal", "macros"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v3", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

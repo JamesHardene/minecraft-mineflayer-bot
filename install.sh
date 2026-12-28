@@ -316,9 +316,11 @@ check_zip_paths() {
 check_required_files() {
   local file
   local files=(
-    install-minecraft-bot.sh package.json package-lock.json
-    src/ai-client.js src/mc-wiki.js src/bot.js src/status-cli.js src/config-admin.js
-    deploy/minecraft-bot.service .env.example
+    install-minecraft-bot.sh
+    bin/mcbot-linux-amd64
+    bin/mcbot-linux-arm64
+    deploy/minecraft-bot.service
+    .env.example
   )
   for file in "${files[@]}"; do
     [[ -f "$WORK_DIR/minecraft-bot/$file" ]] || die "ZIP 缺少必需文件：$file"
@@ -341,8 +343,8 @@ main() {
     if [[ -n "${MC_USERNAME:-}" ]]; then validate_single_line MC_USERNAME "$MC_USERNAME"; args+=(--username "$MC_USERNAME"); fi
     if [[ -n "${MC_AUTH:-}" ]]; then
       MC_AUTH=${MC_AUTH,,}
-      [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
-      args+=(--auth "$MC_AUTH")
+      [[ "$MC_AUTH" == offline ]] || die '当前 v2.0 仅支持离线登录（MC_AUTH=offline）'
+      args+=(--auth offline)
     fi
     if [[ -n "${MC_VERSION:-}" ]]; then
       validate_single_line MC_VERSION "$MC_VERSION"
@@ -354,25 +356,25 @@ main() {
   else
     prompt_value MC_HOST 'Minecraft 服务器地址' ''
     prompt_value MC_PORT 'Minecraft 服务器端口' '25565'
-    prompt_value MC_USERNAME '机器人用户名或 Microsoft 账号' ''
-    prompt_value MC_AUTH '认证模式（offline/microsoft）' 'offline'
-    prompt_value MC_VERSION '协议版本（默认 26.1，输入 auto 自动探测）' '26.1'
+    prompt_value MC_USERNAME '机器人用户名（离线模式）' ''
+    prompt_value MC_VERSION '协议版本（支持 1.21.5~26.1，默认 26.1，输入 auto 自动探测）' '26.1'
     prompt_value MC_SERVER_NAME '服务器名称' "$MC_HOST"
     prompt_password
 
     validate_single_line MC_HOST "$MC_HOST"
     validate_single_line MC_USERNAME "$MC_USERNAME"
-    validate_single_line MC_AUTH "$MC_AUTH"
     validate_single_line MC_PORT "$MC_PORT"
     validate_single_line MC_SERVER_NAME "$MC_SERVER_NAME"
     validate_password "$MC_LOGIN_PASSWORD"
     [[ "$MC_PORT" =~ ^[0-9]+$ && "$MC_PORT" -ge 1 && "$MC_PORT" -le 65535 ]] || die '端口必须是 1 到 65535 的整数'
-    MC_AUTH=${MC_AUTH,,}
-    [[ "$MC_AUTH" == offline || "$MC_AUTH" == microsoft ]] || die '认证模式必须是 offline 或 microsoft'
+    if [[ -n "${MC_AUTH:-}" ]]; then
+      MC_AUTH=${MC_AUTH,,}
+      [[ "$MC_AUTH" == offline ]] || die '当前 v2.0 仅支持离线登录（MC_AUTH=offline）'
+    fi
     validate_single_line MC_VERSION "$MC_VERSION"
     [[ "${MC_VERSION,,}" == 'auto' ]] && MC_VERSION='auto'
 
-    args=(--host "$MC_HOST" --port "$MC_PORT" --username "$MC_USERNAME" --auth "$MC_AUTH" --server-name "$MC_SERVER_NAME")
+    args=(--host "$MC_HOST" --port "$MC_PORT" --username "$MC_USERNAME" --auth offline --server-name "$MC_SERVER_NAME")
     [[ -n "$MC_VERSION" ]] && args+=(--version "$MC_VERSION")
   fi
 

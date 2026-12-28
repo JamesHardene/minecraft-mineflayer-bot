@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,25 +16,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check Bash and JS syntax
+      - name: Check Bash syntax
         run: |
           bash -n install.sh
           bash -n install-minecraft-bot.sh
-          node --check src/ai-client.js
-          node --check src/mc-wiki.js
-          node --check src/bot.js
-          node --check src/config-admin.js
-          node --check src/status-cli.js
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Install Rust musl targets and zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
+      - name: Build static Linux binaries (amd64 & arm64)
+        run: |
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/mcbot target/aarch64-unknown-linux-musl/release/mcbot
+          ls -lh target/x86_64-unknown-linux-musl/release/mcbot target/aarch64-unknown-linux-musl/release/mcbot
 
       - name: Build release archive and checksums (MD5 & SHA-256)
         run: |
           rm -rf dist
-          mkdir -p dist/minecraft-bot/deploy dist/minecraft-bot/src
-          cp .env.example .gitattributes .gitignore install.sh install-minecraft-bot.sh package.json package-lock.json README.md dist/minecraft-bot/
+          mkdir -p dist/minecraft-bot/bin dist/minecraft-bot/deploy
+          cp .env.example .gitattributes .gitignore install.sh install-minecraft-bot.sh README.md dist/minecraft-bot/
           cp deploy/minecraft-bot.service dist/minecraft-bot/deploy/
-          cp src/ai-client.js src/mc-wiki.js src/bot.js src/config-admin.js src/status-cli.js dist/minecraft-bot/src/
-          printf '%s\n' "${GITHUB_REF_NAME}" > dist/minecraft-bot/VERSION
+          cp target/x86_64-unknown-linux-musl/release/mcbot dist/minecraft-bot/bin/mcbot-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/mcbot dist/minecraft-bot/bin/mcbot-linux-arm64
+          chmod +x dist/minecraft-bot/bin/mcbot-linux-amd64 dist/minecraft-bot/bin/mcbot-linux-arm64
           chmod +x dist/minecraft-bot/install.sh dist/minecraft-bot/install-minecraft-bot.sh
+          TAG="${GITHUB_REF_NAME:-v2.0.0}"
+          printf '%s\n' "$TAG" > dist/minecraft-bot/VERSION
           (cd dist && zip -r -X ../minecraft-bot-debian.zip minecraft-bot)
           md5sum minecraft-bot-debian.zip > minecraft-bot-debian.zip.md5
           md5sum -c minecraft-bot-debian.zip.md5
@@ -42,6 +63,7 @@ jobs:
           unzip -Z1 minecraft-bot-debian.zip
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -50,6 +72,6 @@ jobs:
             gh release upload "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256 --clobber
           else
             gh release create "$TAG" minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256 \
-              --title "Minecraft Mineflayer Bot ${TAG}" \
+              --title "Minecraft Idle Bot ${TAG} (Rust v2)" \
               --generate-notes
           fi

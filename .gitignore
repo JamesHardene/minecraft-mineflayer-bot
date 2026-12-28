@@ -1,4 +1,8 @@
-# Dependencies and npm credentials
+# Build outputs
+target/
+dist/
+
+# Legacy Node.js artifacts
 node_modules/
 .npmrc
 .network.env
@@ -24,4 +28,6 @@ servers.json
 
 # Deployment artifacts and local tooling
 minecraft-bot-debian.zip
+minecraft-bot-debian.zip.md5
+minecraft-bot-debian.zip.sha256
 .zcode/

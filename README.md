@@ -1,23 +1,27 @@
-# Debian Mineflayer 挂机机器人
+# Debian Minecraft 挂机机器人 (Rust v2)
 
-基于 [Mineflayer](https://github.com/PrismarineJS/mineflayer) 的 Debian `systemd` 后台挂机机器人。进程独立于 SSH 会话运行，支持断线指数退避重连、开机自启、纯终端交互面板 `mcbot`、反作弊友好挂机模式，以及内置 **AI 私信自动回复** 与 **中文 Minecraft Wiki (`zh.minecraft.wiki`) 实时检索**。
+基于纯 Rust 静态单二进制 `mcbot` 构建的 Debian `systemd` 后台挂机机器人。进程独立于 SSH 会话运行，零 Node.js / npm 运行时依赖，支持断线指数退避重连、开机自启、纯终端交互面板 `mcbot`、Matrix 反作弊友好挂机模式，以及内置 **AI 私信自动回复** 与 **中文 Minecraft Wiki (`zh.minecraft.wiki`) 实时检索**。
 
-- **运行基线**：Node.js 24 LTS（最低 Node.js 22）、Mineflayer `4.39.1`
-- **默认协议**：`MC_VERSION=26.1`（可改为其他受支持版本，或设为 `auto` 自动探测）
-- **目标系统**：Debian 11/12 及兼容的 `systemd` Debian 派生系统
+- **运行时**：纯 Rust 静态单二进制（`musl` 静态链接，`amd64` / `arm64`，运行内存约 5–15 MB）
+- **登录模式**：仅支持 **离线模式（`offline`）**，计算标准离线 v3 UUID，不提供 Microsoft / Mojang 正版认证
+- **协议范围**：`1.21.5` ~ `26.1`（`26.1.1` / `26.1.2`），协议号 **`770` ~ `775`**；默认 `MC_VERSION=26.1`，支持 `MC_VERSION=auto` 通过 Status Ping 自动探测
+- **目标系统**：Debian 11/12 及兼容的 `systemd` Linux 发行版
 
 ---
 
 ## 核心特性
 
-- **后台常驻与优雅管理**：由 `systemd` 托管（`minecraft-bot.service`），支持 `mcbot` 交互式数字菜单与单行 CLI 控制。
-- **反作弊友好挂机**：默认关闭客户端物理模拟（`MC_PHYSICS_ENABLED=false`）并声明 `vanilla` 客户端标识，避免登录冻结期或高延迟下的异常移动包触发 Matrix 等反作弊踢出。
-- **双认证与插件自动登录**：支持 `offline` 离线模式与 `microsoft` 正版设备码登录；支持入服后自动发送 `/l 密码`（密码受 `0640` 权限与日志脱敏保护）。
+- **单二进制一体化**：`/usr/local/bin/mcbot` 同时承担后台守护进程（`mcbot daemon`）、交互式管理菜单与 UTC+8 聊天控制台（`mcbot` / `mcbot chat`）及原子配置管理（`mcbot config-admin`）。
+- **白名单极简解码**：Play 阶段仅解析核心包（~17 个），其余 125+ 区块/实体/粒子包零拷贝直接丢弃，极低 CPU 与内存占用。
+- **Matrix AntiCheat 友好挂机**：
+  - Configuration 阶段仅发送一次 `minecraft:brand=vanilla` 与 `client_information`，Play 阶段绝不重复发送。
+  - `login` / `respawn` 跨维度严格按到达顺序响应 `synchronize_player_position`（`teleport_confirm` + 原坐标 `position_look`），立即响应 `ping`→`pong`、`keep_alive` 与 `chunk_batch_finished`。
+  - 默认关闭物理模拟（`MC_PHYSICS_ENABLED=false`），不发送空转移动包与 `tick_end`；支持 `MC_STOP_ON_KICK=true` 与 `MC_DEBUG_PACKETS` 60 包环形诊断缓冲。
 - **AI 私信自动回复（多协议 + Wiki 联动）**：
   - 独立 `9. AI 设置` 菜单（或 `mcbot ai`），支持一键配置向导、自动探测协议、在线拉取模型列表、流式测速与工具调用自测。
   - 原生兼容 **OpenAI Responses**、**OpenAI Chat Completions**、**Anthropic Messages**、**Google Gemini** 四种协议，支持纯域名、`/v1` 或完整端点地址。
   - 接入 `zh.minecraft.wiki`：支持 **Tool Calling 自主查 Wiki**、**`pre_search` 智能前置检索**、中转站不支持工具时自动降级与 30 分钟熔断、按查询次数动态发送“我想想”防干等提示、追问自动复用最近一次 Wiki 上下文。
-- **安全更新与网络偏好复用**：`mcbot update` 从 GitHub Release 拉取部署包并校验 **SHA-256 + MD5**；首次安装自动测速选出最优 GitHub 通道与 npm registry 并缓存至 `.network.env`，后续原地更新直接复用偏好跳过重复测速。
+- **安全更新与网络偏好复用**：`mcbot update` 从 GitHub Release 拉取部署包并校验 **SHA-256 + MD5**；首次安装自动测速选出最优 GitHub 通道并缓存至 `.network.env`，后续原地更新直接复用跳过重复测速。
 
 ---
 
@@ -42,14 +46,13 @@ sudo ./install-minecraft-bot-bootstrap.sh
 
 ```bash
 # 固定安装指定 Release
-sudo MCBOT_RELEASE_TAG=v1.0.27 ./install-minecraft-bot-bootstrap.sh
+sudo MCBOT_RELEASE_TAG=v2.0.0 ./install-minecraft-bot-bootstrap.sh
 
 # 非交互环境变量安装（密码建议交互输入，自动化时请使用短生命周期环境变量）
 sudo env \
   MC_HOST=play.example.com \
   MC_PORT=25565 \
   MC_USERNAME=BotName \
-  MC_AUTH=offline \
   MC_VERSION=26.1 \
   MC_SERVER_NAME="我的服务器" \
   MCBOT_NO_START=1 \
@@ -60,44 +63,34 @@ sudo env \
 
 ### 方式二：本地目录直接安装
 
-克隆仓库或解压部署包后，在目录内运行正式安装器：
+解压部署包后，在目录内运行正式安装器：
 
 ```bash
 chmod +x install-minecraft-bot.sh
 
-# 离线模式服务器
 sudo ./install-minecraft-bot.sh \
-  --offline \
   --host play.example.com \
   --port 25565 \
   --username BotName \
   --server-name "我的服务器"
-
-# Microsoft 正版账号
-sudo ./install-minecraft-bot.sh \
-  --host play.example.com \
-  --port 25565 \
-  --username your-account@example.com \
-  --auth microsoft \
-  --server-name "我的服务器"
 ```
 
 常用安装选项：
-- `--version VERSION`：指定协议版本（默认 `26.1`，传入 `auto` 启用自动探测）。
+- `--version VERSION`：指定协议版本（支持 `1.21.5` ~ `26.1`，默认 `26.1`，传入 `auto` 启用自动探测）。
 - `--password PASSWORD`：设置服务器登录插件 `/l` 密码（生产环境更推荐通过 `MC_LOGIN_PASSWORD` 环境变量或安装后用 `mcbot` 菜单 3 / `sudoedit` 配置，避免出现在 shell history）。
 - `--no-start`：完成安装并启用开机自启，但不立即启动服务。
-- `--reprobe-network`：强制重新测速 GitHub 通道与 npm registry（等价于 `MCBOT_REPROBE_NETWORK=1`）。
+- `--reprobe-network`：强制重新测速 GitHub 通道（等价于 `MCBOT_REPROBE_NETWORK=1`）。
 
 ### 安装目录与权限布局
 
 | 路径 | 用途 | 权限 |
 | --- | --- | --- |
-| `/opt/minecraft-bot` | 程序代码、依赖、`VERSION`、`.npmrc`、`.network.env` | `root:root` / `node_modules` 为 `root:minecraft-bot` |
+| `/opt/minecraft-bot` | `VERSION`、`.network.env` 及部署元数据 | `root:root` |
+| `/usr/local/bin/mcbot` | 全局 Rust 单二进制（守护进程 + 管理终端 + 配置管理） | `0755` |
 | `/etc/minecraft-bot/minecraft-bot.env` | 唯一运行配置文件（含敏感密码与 API Key） | `0640` (`root:minecraft-bot`) |
-| `/var/lib/minecraft-bot` | 运行状态 `status.json` 与 Microsoft 认证缓存 `auth/` | `minecraft-bot` (`auth/` 为 `0700`) |
+| `/var/lib/minecraft-bot/status.json` | 实时运行状态（dirty-flag 原子写入） | `minecraft-bot` |
 | `/run/minecraft-bot/control.sock` | 本机聊天与指令控制 Unix Socket | `0660` (`minecraft-bot` 组可读写) |
 | `/etc/systemd/system/minecraft-bot.service` | `systemd` 服务单元 | `0644` |
-| `/usr/local/bin/mcbot` | 全局终端管理命令 | `0755` |
 | `/usr/local/sbin/mcbot-{config,update,uninstall}` | 受控配置写入、原地更新与卸载脚本 | `0750` |
 
 > 通过 `sudo` 安装时会自动将当前用户加入 `minecraft-bot` 组；重新登录或执行 `newgrp minecraft-bot` 后即可免 `sudo` 使用 `mcbot say` / `mcbot chat`。
@@ -123,7 +116,7 @@ mcbot once             # 单次打印详细状态面板（等同 mcbot status）
 mcbot watch            # 实时刷新状态面板（按 q 退出）
 mcbot say "大家好"      # 在游戏聊天栏发言
 mcbot command list     # 发送 Minecraft 指令 /list
-mcbot chat             # 进入持续交互聊天/指令控制台（:status / :help / :quit）
+mcbot chat             # 进入持续交互聊天/指令控制台（固定 UTC+8 时间戳，:status / :help / :quit）
 mcbot ai               # 直接进入 9. AI 设置菜单
 mcbot start|stop|restart  # 控制 systemd 服务
 mcbot logs             # 实时跟踪 journalctl 服务日志
@@ -132,8 +125,8 @@ mcbot version          # 查看当前安装版本
 mcbot help             # 查看命令帮助
 ```
 
-- **菜单 3（编辑配置）**：按编号点选修改，未保存项会以黄色 `*` 标出；默认显示 7 个常用连接/登录项，按 `a` 展开/收起高级项，按 `s` 原子保存并自动重启服务。密码输入不回显，输入 `CLEAR` 可清除。
-- **菜单 1 / `mcbot chat`**：普通文本作为聊天发送，以 `/` 开头的内容作为 Minecraft 指令发送；所有控制命令仅通过本机 Unix Socket 发送给 Mineflayer，不会在宿主机 shell 执行。
+- **菜单 3（编辑配置）**：按编号点选修改，未保存项会以黄色 `*` 标出；默认显示常用连接/登录项，按 `a` 展开/收起高级项，按 `s` 原子保存并自动重启服务。密码输入不回显，输入 `CLEAR` 可清除。
+- **菜单 1 / `mcbot chat`**：普通文本作为聊天发送，以 `/` 开头的内容作为 Minecraft 指令发送；所有控制命令仅通过本机 Unix Socket 发送给守护进程，不会在宿主机 shell 执行。
 
 ---
 
@@ -174,39 +167,38 @@ mcbot help             # 查看命令帮助
 | `prefix` | 仅当私信以 `wiki `（或 `查wiki `）开头时触发检索 |
 | `off` | 关闭 Wiki 检索 |
 
-Wiki 检索特性：
-- **俗称映射与精准章节抽取**：自动将玩家俗称（如 `小黑`→`末影人`、`下半砖`→`台阶`、`苦力怕`→`爬行者`、`含水方块`→`含水` 等）拆分为官方词条，优先抽取与问题相关的章节（如 `=== 瞬移 ===`），降权版本号/教程干扰页。
-- **动态“我想想”防干等提示**：查 Wiki 时按 `max(1.6s, 查询次数 × 0.8s)` 计算延迟，超时未答完前先私信回复一次“我想想”；若提前生成完毕则自动取消发送。
-- **追问上下文保留**：玩家开启上下文记忆时，会话会保留最近一次命中的 Wiki 摘录，后续追问“你确定吗 / 为什么 / Java版呢”时直接复用原文作答。
-- **防刷与安全护栏**：支持单人冷却（`MC_AI_COOLDOWN_SECONDS`）、全局 RPM/RPH、最大并发数、请求超时自动致歉提示（默认 45 秒）、玩家白名单/黑名单与 API Key 日志脱敏。
-
 ---
 
-## 认证模式与反作弊设置
+## 离线登录、协议版本与反作弊说明
 
-### Offline 离线登录与插件自动登录
+### 离线登录与插件自动登录
 
-- 设置 `MC_AUTH=offline` 时，`MC_USERNAME` 为游戏内用户名，仅适用于明确开启 `online-mode=false` 且获授权的服务器。
-- 若服务器使用登录插件，配置 `MC_LOGIN_PASSWORD` 后，机器人每次 `spawn` 会等待 `MC_LOGIN_DELAY_SECONDS`（默认 3 秒）并发送 `MC_LOGIN_COMMAND`（默认 `/l`）+ 密码。未配置密码时不发送。
+- 本程序仅支持 `offline` 模式，适用于明确开启 `online-mode=false` 且获授权的服务器。若旧配置中残留 `MC_AUTH=microsoft`，或目标服务器启用了正版加密（`encryption_begin`），进程将明确报错并拒绝登录。
+- 若服务器使用登录插件，配置 `MC_LOGIN_PASSWORD` 后，机器人每次进入世界后会等待 `MC_LOGIN_DELAY_SECONDS`（默认 3 秒）并发送 `MC_LOGIN_COMMAND`（默认 `/l`）+ 密码。未配置密码时不发送。
 
-### Microsoft 正版登录
+### 支持的 Minecraft 版本与协议号
 
-- 设置 `MC_AUTH=microsoft` 后，首次启动运行 `mcbot logs`（或 `sudo journalctl -u minecraft-bot.service -f`），按日志中的设备码提示完成登录；凭证缓存于 `/var/lib/minecraft-bot/auth`。
+| 协议号 | Minecraft 版本 |
+| --- | --- |
+| `770` | `1.21.5` |
+| `771` | `1.21.6` |
+| `772` | `1.21.7` / `1.21.8` |
+| `773` | `1.21.9` / `1.21.10` |
+| `774` | `1.21.11` |
+| `775` | `26.1` / `26.1.1` / `26.1.2` |
 
 ### 物理模拟与反作弊兼容性（`MC_PHYSICS_ENABLED`）
 
-- 默认 `MC_PHYSICS_ENABLED=false`：不主动发送客户端物理移动包并跳过 Anti-AFK 视角转动，仅保持在线与聊天/指令收发，兼容 Matrix AntiCheat 等严格反作弊环境。
+- 默认 `MC_PHYSICS_ENABLED=false`：不主动发送客户端物理移动包与 `tick_end`，跳过 Anti-AFK 视角转动，仅保持在线、响应传送确认/心跳与聊天指令收发，兼容 Matrix AntiCheat 等严格反作弊环境。
 - 如需开启轻量 Anti-AFK，可在 `mcbot` 菜单 `3 → a` 展开高级项将 `MC_PHYSICS_ENABLED` 改为 `true`（`MC_ANTIAFK` 默认 `true`，每 45 秒加随机抖动微调视角，且推迟至入服登录后执行）。
 
 ---
 
-## 网络探测与原地更新
+## 网络探测、原地更新与卸载
 
-- **首次安装**：自动对 GitHub 直连（`https://github.com`）与镜像（`https://gh-proxy.com/https://github.com`），以及 npm registry（`registry.npmjs.org` 与 `registry.npmmirror.com`）测速，选出延迟最低的通道写入 `/opt/minecraft-bot/.network.env` 和 `/opt/minecraft-bot/.npmrc`。
-- **原地更新（`mcbot update` / 菜单 7）**：
-  - 自动读取 `.network.env` 中的 `GITHUB_BASE_URL` 下载最新 Release，并执行 **MD5 + SHA-256** 校验。
-  - 调用新包内的 `install-minecraft-bot.sh` 时，若 `.network.env` 已有合法的 `GITHUB_BASE_URL` 和 `NPM_REGISTRY`，将**直接复用并跳过重复测速**；仅在缓存的 npm 源安装失败时自动回退重测并更新偏好。
-- **强制重新测速**：网络环境变化时可执行：
+- **首次安装**：自动对 GitHub 直连（`https://github.com`）与镜像测速，选出延迟最低的通道写入 `/opt/minecraft-bot/.network.env`。
+- **原地更新（`mcbot update` / 菜单 7）**：自动复用 `.network.env` 中的 `GITHUB_BASE_URL` 下载最新 Release，执行 **MD5 + SHA-256** 校验并平滑替换 `/usr/local/bin/mcbot`。
+- **强制重新测速**：
 
 ```bash
 sudo MCBOT_REPROBE_NETWORK=1 /usr/local/sbin/mcbot-update
@@ -214,44 +206,10 @@ sudo MCBOT_REPROBE_NETWORK=1 /usr/local/sbin/mcbot-update
 sudo ./install-minecraft-bot.sh --reprobe-network
 ```
 
-自定义镜像/源环境变量：`MCBOT_GITHUB_MIRRORS`（逗号分隔）、`MCBOT_NPM_REGISTRIES`（逗号分隔）。
-
----
-
-## 常用排错与卸载
-
-### 1. 依赖权限报错（`permission denied`）
-
-若日志出现读取 `/opt/minecraft-bot/node_modules/.../package.json` 权限不足：
-
-```bash
-sudo systemctl stop minecraft-bot.service
-sudo chown -R root:minecraft-bot /opt/minecraft-bot/node_modules
-sudo find /opt/minecraft-bot/node_modules -type d -exec chmod 0755 {} +
-sudo find /opt/minecraft-bot/node_modules -type f -exec chmod 0644 {} +
-sudo -u minecraft-bot /usr/bin/node -e "require.resolve('mineflayer')"
-sudo systemctl reset-failed minecraft-bot.service
-sudo systemctl restart minecraft-bot.service
-```
-
-### 2. 缺少 `mineflayer` 模块
-
-```bash
-sudo systemctl stop minecraft-bot.service
-sudo npm ci --prefix /opt/minecraft-bot --omit=dev --no-audit --no-fund --engine-strict
-sudo systemctl restart minecraft-bot.service
-```
-
-### 3. 协议版本不兼容
-
-Mineflayer `4.39.1` 支持特定协议范围。若日志提示不支持服务器协议版本，可在 `mcbot` 菜单 `3` 修改 `MC_VERSION`（例如改为 `auto` 或具体版本如 `1.21.11` / `26.1`）后按 `s` 保存重启。
-
-### 4. 卸载
-
-推荐使用 `mcbot` 主菜单 **`8. 卸载`**（输入 `UNINSTALL` 确认），或直接运行：
+- **卸载**：推荐使用 `mcbot` 主菜单 **`8. 卸载`**（输入 `UNINSTALL` 确认），或直接运行：
 
 ```bash
 sudo /usr/local/sbin/mcbot-uninstall
 ```
 
-该操作会停止并移除 `systemd` 服务、程序目录 `/opt/minecraft-bot`、配置 `/etc/minecraft-bot`、状态与认证缓存 `/var/lib/minecraft-bot` 以及 `minecraft-bot` 系统用户/组。
+该操作会停止并移除 `systemd` 服务、`/usr/local/bin/mcbot`、`/opt/minecraft-bot`、`/etc/minecraft-bot`、`/var/lib/minecraft-bot` 以及 `minecraft-bot` 系统用户/组。

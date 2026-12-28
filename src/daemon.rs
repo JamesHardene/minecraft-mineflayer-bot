@@ -1,0 +1,1848 @@
+use crate::ai::{
+    parse_incoming_whisper, send_ai_request, AiRequestOptions, ChatMessage, ToolCallback,
+};
+use crate::config::{BotConfig, Redactor};
+use crate::mc::client::{run_session, ConnectOptions, McCommand, McEvent, PacketDebugEntry};
+use crate::wiki::{
+    extract_focus_keywords, extract_wiki_query, mc_wiki_tool_def, search_minecraft_wiki,
+    WikiSearchOptions,
+};
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::time::sleep;
+
+const CONTROL_LINE_LIMIT: usize = 8192;
+const AI_TOOL_CAPABILITY_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotStatus {
+    pub schema_version: u32,
+    pub process_pid: u32,
+    pub status: String,
+    pub bot_username: String,
+    pub bot_uuid: Option<String>,
+    pub server_name: String,
+    pub host: String,
+    pub port: u16,
+    pub server_address: String,
+    pub auth: String,
+    pub started_at: String,
+    pub connected_at: Option<String>,
+    pub disconnected_at: Option<String>,
+    pub last_update_at: Option<String>,
+    pub next_reconnect_at: Option<String>,
+    pub reconnect_attempt: u32,
+    pub latency_ms: Option<i32>,
+    pub online_players: Option<usize>,
+    pub visible_players: Vec<String>,
+    pub world: Option<String>,
+    pub position: Option<PositionState>,
+    pub last_error: Option<String>,
+    pub kicked_reason: Option<String>,
+}
+
+impl BotStatus {
+    fn new(cfg: &BotConfig) -> Self {
+        Self {
+            schema_version: 2,
+            process_pid: std::process::id(),
+            status: "starting".into(),
+            bot_username: cfg.username.clone(),
+            bot_uuid: None,
+            server_name: cfg.server_name.clone(),
+            host: cfg.host.clone(),
+            port: cfg.port,
+            server_address: format!("{}:{}", cfg.host, cfg.port),
+            auth: cfg.auth.clone(),
+            started_at: now_iso(),
+            connected_at: None,
+            disconnected_at: None,
+            last_update_at: None,
+            next_reconnect_at: None,
+            reconnect_attempt: 0,
+            latency_ms: None,
+            online_players: None,
+            visible_players: Vec::new(),
+            world: None,
+            position: None,
+            last_error: None,
+            kicked_reason: None,
+        }
+    }
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn log_json(redactor: &Redactor, level: &str, message: &str, mut details: Value) {
+    let mut map = serde_json::Map::new();
+    map.insert("time".into(), Value::String(now_iso()));
+    map.insert("level".into(), Value::String(level.into()));
+    map.insert("message".into(), Value::String(message.into()));
+    if let Value::Object(extra) = details.take() {
+        for (k, v) in extra {
+            map.insert(k, v);
+        }
+    }
+    let redacted = redactor.redact_value(&Value::Object(map));
+    println!("{}", redacted);
+}
+
+#[derive(Debug, Clone)]
+struct WikiSnapshot {
+    titles: Vec<String>,
+    context_text: String,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PlayerAiHistory {
+    updated_at: Instant,
+    messages: Vec<ChatMessage>,
+    last_wiki: Option<WikiSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedToolCapability {
+    mode: String, // "chat_tools" | "pre_search"
+    reason: String,
+    updated_at: Instant,
+}
+
+struct AiRuntimeState {
+    histories: HashMap<String, PlayerAiHistory>,
+    last_reply_at: HashMap<String, Instant>,
+    in_flight_players: HashSet<String>,
+    global_request_times: VecDeque<Instant>,
+    tool_cap_cache: HashMap<String, CachedToolCapability>,
+    active_requests: usize,
+}
+
+impl AiRuntimeState {
+    fn new() -> Self {
+        Self {
+            histories: HashMap::new(),
+            last_reply_at: HashMap::new(),
+            in_flight_players: HashSet::new(),
+            global_request_times: VecDeque::new(),
+            tool_cap_cache: HashMap::new(),
+            active_requests: 0,
+        }
+    }
+
+    fn prune_histories(&mut self, ttl: Duration) {
+        let now = Instant::now();
+        self.histories
+            .retain(|_, v| now.duration_since(v.updated_at) <= ttl);
+    }
+
+    fn check_global_rate_limit(&mut self, max_rpm: usize, max_rph: usize) -> Option<&'static str> {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        while let Some(&front) = self.global_request_times.front() {
+            if now.duration_since(front) > hour {
+                self.global_request_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if max_rph > 0 && self.global_request_times.len() >= max_rph {
+            return Some("rph_limit");
+        }
+        if max_rpm > 0 {
+            let minute = Duration::from_secs(60);
+            let mut last_min = 0usize;
+            for &t in self.global_request_times.iter().rev() {
+                if now.duration_since(t) <= minute {
+                    last_min += 1;
+                } else {
+                    break;
+                }
+            }
+            if last_min >= max_rpm {
+                return Some("rpm_limit");
+            }
+        }
+        None
+    }
+
+    fn get_cached_tool_cap(&mut self, key: &str) -> Option<CachedToolCapability> {
+        let now = Instant::now();
+        if let Some(entry) = self.tool_cap_cache.get(key) {
+            if now.duration_since(entry.updated_at) <= AI_TOOL_CAPABILITY_TTL {
+                return Some(entry.clone());
+            }
+        }
+        self.tool_cap_cache.remove(key);
+        None
+    }
+
+    fn set_cached_tool_cap(&mut self, key: String, mode: &str, reason: &str) {
+        self.tool_cap_cache.insert(
+            key,
+            CachedToolCapability {
+                mode: mode.to_string(),
+                reason: reason.to_string(),
+                updated_at: Instant::now(),
+            },
+        );
+    }
+}
+
+struct SharedDaemon {
+    cfg: BotConfig,
+    redactor: Redactor,
+    status: RwLock<BotStatus>,
+    status_dirty: AtomicBool,
+    status_warn_shown: AtomicBool,
+    stopping: AtomicBool,
+    halted_on_kick: AtomicBool,
+    active_cmd_tx: RwLock<Option<mpsc::UnboundedSender<McCommand>>>,
+    event_broadcast: broadcast::Sender<Value>,
+    ai_state: Mutex<AiRuntimeState>,
+    bot_yaw_pitch: Mutex<(f32, f32)>,
+}
+
+impl SharedDaemon {
+    async fn status_snapshot_json(&self) -> Value {
+        let st = self.status.read().await.clone();
+        let val = serde_json::to_value(st).unwrap_or(Value::Null);
+        self.redactor.redact_value(&val)
+    }
+
+    fn mark_dirty(&self) {
+        self.status_dirty.store(true, Ordering::Relaxed);
+    }
+
+    async fn flush_status(&self, force: bool) {
+        if !force && !self.status_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.status_dirty.store(false, Ordering::Relaxed);
+
+        let mut st = self.status.write().await;
+        st.last_update_at = Some(now_iso());
+        let val = self.redactor.redact_value(&serde_json::to_value(&*st).unwrap_or(Value::Null));
+        drop(st);
+
+        let path = &self.cfg.status_file;
+        let tmp_path = path.with_extension(format!("{}.tmp", std::process::id()));
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+        );
+
+        let write_result = (|| -> Result<()> {
+            fs::write(&tmp_path, body.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+            }
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        match write_result {
+            Ok(()) => {
+                self.status_warn_shown.store(false, Ordering::Relaxed);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                if !self.status_warn_shown.swap(true, Ordering::AcqRel) {
+                    log_json(
+                        &self.redactor,
+                        "warn",
+                        "could not write status file",
+                        json!({ "error": e.to_string(), "statusFile": path.display().to_string() }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn broadcast_event(&self, payload: Value) {
+        let redacted = self.redactor.redact_value(&payload);
+        let _ = self.event_broadcast.send(redacted);
+    }
+
+    async fn send_mc_chat(&self, text: String) -> Result<()> {
+        let st = self.status.read().await;
+        if st.status != "online" {
+            bail!("bot is not online (status: {})", st.status);
+        }
+        drop(st);
+        let guard = self.active_cmd_tx.read().await;
+        if let Some(ref tx) = *guard {
+            tx.send(McCommand::Chat(text))
+                .map_err(|_| anyhow!("bot connection channel closed"))?;
+            Ok(())
+        } else {
+            bail!("bot is not connected");
+        }
+    }
+
+    async fn send_mc_command(&self, command: String) -> Result<()> {
+        let st = self.status.read().await;
+        if st.status != "online" {
+            bail!("bot is not online (status: {})", st.status);
+        }
+        drop(st);
+        let guard = self.active_cmd_tx.read().await;
+        if let Some(ref tx) = *guard {
+            tx.send(McCommand::Command(command))
+                .map_err(|_| anyhow!("bot connection channel closed"))?;
+            Ok(())
+        } else {
+            bail!("bot is not connected");
+        }
+    }
+}
+
+fn split_reply_chunks(text: &str, max_chunk_len: usize, max_chunks: usize) -> Vec<String> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chunk_len.max(16);
+    let max_c = max_chunks.max(1);
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    while offset < chars.len() && chunks.len() < max_c {
+        let remaining = chars.len() - offset;
+        if chunks.len() == max_c - 1 && remaining > limit {
+            let take = limit.saturating_sub(1).max(1);
+            let s: String = chars[offset..offset + take].iter().collect();
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                chunks.push(format!("{}…", trimmed));
+            }
+            break;
+        }
+        let take = remaining.min(limit);
+        let s: String = chars[offset..offset + take].iter().collect();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            chunks.push(trimmed.to_string());
+        }
+        offset += take;
+    }
+    chunks
+}
+
+fn compute_wiki_thinking_delay_ms(lookup_count: usize) -> u64 {
+    let count = lookup_count.max(1) as u64;
+    (count * 800).max(1600)
+}
+
+struct ThinkingNotifier {
+    shared: Arc<SharedDaemon>,
+    sender: String,
+    count: AtomicUsize,
+    sent: AtomicBool,
+    cancelled: AtomicBool,
+    first_lookup_at: Mutex<Option<Instant>>,
+    sent_at: Mutex<Option<Instant>>,
+    timer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl ThinkingNotifier {
+    fn new(shared: Arc<SharedDaemon>, sender: String) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            sender,
+            count: AtomicUsize::new(0),
+            sent: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            first_lookup_at: Mutex::new(None),
+            sent_at: Mutex::new(None),
+            timer_handle: Mutex::new(None),
+        })
+    }
+
+    fn notify_lookup(self: &Arc<Self>) {
+        let new_count = self.count.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.cancelled.load(Ordering::Acquire) || self.sent.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let first = {
+            let mut g = self.first_lookup_at.lock().unwrap();
+            *g.get_or_insert(now)
+        };
+        let target_delay = Duration::from_millis(compute_wiki_thinking_delay_ms(new_count));
+        let remaining = target_delay.saturating_sub(now.duration_since(first));
+
+        let mut th = self.timer_handle.lock().unwrap();
+        if let Some(old) = th.take() {
+            old.abort();
+        }
+        let me = Arc::clone(self);
+        let target_ms = target_delay.as_millis() as u64;
+        *th = Some(tokio::spawn(async move {
+            sleep(remaining).await;
+            if me.cancelled.load(Ordering::Acquire)
+                || me.sent.swap(true, Ordering::AcqRel)
+                || me.shared.stopping.load(Ordering::Acquire)
+            {
+                return;
+            }
+            *me.sent_at.lock().unwrap() = Some(Instant::now());
+            let cmd = format!(
+                "{} {} 我想想",
+                me.shared.cfg.ai_reply_command, me.sender
+            );
+            match me.shared.send_mc_chat(cmd).await {
+                Ok(()) => {
+                    log_json(
+                        &me.shared.redactor,
+                        "info",
+                        "ai wiki thinking notice sent",
+                        json!({
+                            "sender": me.sender,
+                            "wikiLookups": me.count.load(Ordering::Acquire),
+                            "delayMs": target_ms
+                        }),
+                    );
+                }
+                Err(e) => {
+                    log_json(
+                        &me.shared.redactor,
+                        "warn",
+                        "ai wiki thinking notice failed",
+                        json!({ "sender": me.sender, "error": e.to_string() }),
+                    );
+                }
+            }
+        }));
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(h) = self.timer_handle.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+}
+
+fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message: Option<Value>) {
+    if !shared.cfg.ai_enabled
+        || shared.cfg.ai_api_url.is_empty()
+        || shared.stopping.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    let bot_username = shared.cfg.username.clone();
+    let Some(whisper) = parse_incoming_whisper(
+        &plain_text,
+        json_message.as_ref(),
+        &bot_username,
+        shared.cfg.ai_whisper_regex.as_ref(),
+    ) else {
+        return;
+    };
+
+    let player_key = whisper.sender.to_ascii_lowercase();
+    if !shared.cfg.ai_blocklist.is_empty() && shared.cfg.ai_blocklist.contains(&player_key) {
+        log_json(
+            &shared.redactor,
+            "info",
+            "ai whisper ignored by blocklist",
+            json!({ "sender": whisper.sender }),
+        );
+        return;
+    }
+    if !shared.cfg.ai_allowlist.is_empty() && !shared.cfg.ai_allowlist.contains(&player_key) {
+        log_json(
+            &shared.redactor,
+            "info",
+            "ai whisper ignored by allowlist",
+            json!({ "sender": whisper.sender }),
+        );
+        return;
+    }
+
+    let now = Instant::now();
+    {
+        let mut st = shared.ai_state.lock().unwrap();
+        if st.in_flight_players.contains(&player_key) {
+            return;
+        }
+        if shared.cfg.ai_cooldown_ms > 0 {
+            if let Some(&last_at) = st.last_reply_at.get(&player_key) {
+                if now.duration_since(last_at) < Duration::from_millis(shared.cfg.ai_cooldown_ms) {
+                    return;
+                }
+            }
+        }
+        if st.active_requests >= shared.cfg.ai_max_concurrent {
+            log_json(
+                &shared.redactor,
+                "warn",
+                "ai whisper skipped due to concurrency limit",
+                json!({ "sender": whisper.sender, "limit": shared.cfg.ai_max_concurrent }),
+            );
+            return;
+        }
+        if let Some(reason) =
+            st.check_global_rate_limit(shared.cfg.ai_max_rpm, shared.cfg.ai_max_rph)
+        {
+            log_json(
+                &shared.redactor,
+                "warn",
+                "ai whisper skipped due to global rate limit",
+                json!({ "sender": whisper.sender, "reason": reason }),
+            );
+            return;
+        }
+        st.in_flight_players.insert(player_key.clone());
+        st.last_reply_at.insert(player_key.clone(), now);
+        st.global_request_times.push_back(now);
+        st.active_requests += 1;
+    }
+
+    let preview: String = whisper.content.chars().take(120).collect();
+    log_json(
+        &shared.redactor,
+        "info",
+        "ai whisper detected",
+        json!({ "sender": whisper.sender, "content": preview }),
+    );
+
+    tokio::spawn(async move {
+        let notifier = ThinkingNotifier::new(Arc::clone(&shared), whisper.sender.clone());
+        let res = request_ai_reply(
+            Arc::clone(&shared),
+            whisper.sender.clone(),
+            whisper.content.clone(),
+            Arc::clone(&notifier),
+        )
+        .await;
+        notifier.cancel();
+
+        match res {
+            Ok((reply, protocol, fallback_used, wiki_titles, wiki_method)) => {
+                if !shared.stopping.load(Ordering::Acquire) {
+                    if notifier.sent.load(Ordering::Acquire) && shared.cfg.ai_chunk_delay_ms > 0 {
+                        let sent_at_opt = *notifier.sent_at.lock().unwrap();
+                        if let Some(sent_at) = sent_at_opt {
+                            let elapsed = sent_at.elapsed();
+                            let delay = Duration::from_millis(shared.cfg.ai_chunk_delay_ms);
+                            if elapsed < delay {
+                                sleep(delay - elapsed).await;
+                            }
+                        }
+                    }
+                    let prefix = format!("{} {} ", shared.cfg.ai_reply_command, whisper.sender);
+                    let max_chunk = shared
+                        .cfg
+                        .ai_max_reply_length
+                        .min(250usize.saturating_sub(prefix.chars().count()))
+                        .max(16);
+                    let chunks = split_reply_chunks(&reply, max_chunk, shared.cfg.ai_max_chunks);
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        if shared.stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if idx > 0 && shared.cfg.ai_chunk_delay_ms > 0 {
+                            sleep(Duration::from_millis(shared.cfg.ai_chunk_delay_ms)).await;
+                        }
+                        let _ = shared.send_mc_chat(format!("{}{}", prefix, chunk)).await;
+                    }
+                    let reply_preview: String = reply.chars().take(160).collect();
+                    log_json(
+                        &shared.redactor,
+                        "info",
+                        "ai whisper reply sent",
+                        json!({
+                            "sender": whisper.sender,
+                            "command": shared.cfg.ai_reply_command,
+                            "protocol": protocol,
+                            "fallbackUsed": fallback_used,
+                            "wikiMethod": wiki_method,
+                            "wikiTitles": wiki_titles,
+                            "wikiLookups": notifier.count.load(Ordering::Acquire),
+                            "wikiThinkingSent": notifier.sent.load(Ordering::Acquire),
+                            "chunks": chunks.len(),
+                            "reply": reply_preview
+                        }),
+                    );
+                }
+            }
+            Err((err_msg, is_timeout)) => {
+                log_json(
+                    &shared.redactor,
+                    "warn",
+                    "ai whisper reply failed",
+                    json!({
+                        "sender": whisper.sender,
+                        "isTimeout": is_timeout,
+                        "error": err_msg
+                    }),
+                );
+                if is_timeout && !shared.stopping.load(Ordering::Acquire) {
+                    let msg = format!(
+                        "{} {} 抱歉，刚才查询思考超时了，可以稍后再问我一次。",
+                        shared.cfg.ai_reply_command, whisper.sender
+                    );
+                    let _ = shared.send_mc_chat(msg).await;
+                }
+            }
+        }
+
+        let mut st = shared.ai_state.lock().unwrap();
+        st.in_flight_players.remove(&player_key);
+        st.active_requests = st.active_requests.saturating_sub(1);
+    });
+}
+
+async fn request_ai_reply(
+    shared: Arc<SharedDaemon>,
+    sender: String,
+    content: String,
+    notifier: Arc<ThinkingNotifier>,
+) -> std::result::Result<(String, String, Option<String>, Vec<String>, String), (String, bool)> {
+    let player_key = sender.to_ascii_lowercase();
+    let use_context = shared.cfg.ai_context_enabled && shared.cfg.ai_max_history > 0;
+    let ttl = Duration::from_millis(shared.cfg.ai_history_ttl_ms);
+
+    let (history, prior_wiki, cached_tool_cap) = {
+        let mut st = shared.ai_state.lock().unwrap();
+        st.prune_histories(ttl);
+        let rec = st.histories.get(&player_key).cloned();
+        let hist = if use_context {
+            rec.as_ref()
+                .map(|r| {
+                    let max_msgs = shared.cfg.ai_max_history * 2;
+                    let start = r.messages.len().saturating_sub(max_msgs);
+                    r.messages[start..].to_vec()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let pw = if use_context {
+            rec.and_then(|r| r.last_wiki)
+                .filter(|w| !w.context_text.is_empty() && w.updated_at.elapsed() <= ttl)
+        } else {
+            None
+        };
+        let cache_key = format!(
+            "{}|{}|{}",
+            shared.cfg.ai_api_url, shared.cfg.ai_protocol, shared.cfg.ai_model
+        );
+        let cap = st.get_cached_tool_cap(&cache_key);
+        (hist, pw, cap)
+    };
+
+    let mut messages = history.clone();
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: format!("[{}] {}", sender, content),
+    });
+
+    let wiki_titles: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let wiki_method: Arc<Mutex<String>> = Arc::new(Mutex::new("none".to_string()));
+    let latest_wiki: Arc<Mutex<Option<WikiSnapshot>>> = Arc::new(Mutex::new(None));
+
+    let append_prior_wiki = |base_prompt: &str| -> String {
+        if let Some(ref pw) = prior_wiki {
+            format!(
+                "{}\n\n以下是上一轮已从中文 Minecraft Wiki（{}）检索到的参考资料（仅在玩家追问上一轮话题如「确定吗/为什么/版本差异」时直接以此为依据给出明确答复；若玩家已切换话题则忽略，且禁止反问要不要再查）：\n{}",
+                base_prompt, shared.cfg.ai_wiki_base_url, pw.context_text
+            )
+        } else {
+            base_prompt.to_string()
+        }
+    };
+
+    let run_pre_search = |mode: String,
+                          shared_ref: Arc<SharedDaemon>,
+                          sender_ref: String,
+                          content_ref: String,
+                          messages_ref: Vec<ChatMessage>,
+                          prior_wiki_ref: Option<WikiSnapshot>,
+                          wiki_titles_ref: Arc<Mutex<Vec<String>>>,
+                          wiki_method_ref: Arc<Mutex<String>>,
+                          latest_wiki_ref: Arc<Mutex<Option<WikiSnapshot>>>,
+                          notifier_ref: Arc<ThinkingNotifier>| async move {
+        let mut prompt_with_wiki = shared_ref.cfg.ai_system_prompt.clone();
+        if let Some(intent) = extract_wiki_query(&content_ref, &mode) {
+            let search_input = if !intent.raw_query.is_empty() {
+                intent.raw_query.clone()
+            } else {
+                intent.query.clone()
+            };
+            let n_clone = Arc::clone(&notifier_ref);
+            let wiki_res = search_minecraft_wiki(
+                &search_input,
+                WikiSearchOptions {
+                    base_url: &shared_ref.cfg.ai_wiki_base_url,
+                    timeout_ms: shared_ref.cfg.ai_wiki_timeout_ms,
+                    ..Default::default()
+                },
+                move |_, _| {
+                    n_clone.notify_lookup();
+                },
+            )
+            .await;
+
+            if !wiki_res.context_text.is_empty() {
+                *wiki_method_ref.lock().unwrap() = "pre_search".into();
+                let mut titles_guard = wiki_titles_ref.lock().unwrap();
+                for p in &wiki_res.pages {
+                    if !p.title.is_empty() && !titles_guard.contains(&p.title) {
+                        titles_guard.push(p.title.clone());
+                    }
+                }
+                let titles_snap = titles_guard.clone();
+                drop(titles_guard);
+
+                let ctx_clip: String = wiki_res.context_text.chars().take(1500).collect();
+                *latest_wiki_ref.lock().unwrap() = Some(WikiSnapshot {
+                    titles: titles_snap.clone(),
+                    context_text: ctx_clip,
+                    updated_at: Instant::now(),
+                });
+
+                prompt_with_wiki = format!(
+                    "{}\n\n以下是从中文 Minecraft Wiki（{}）检索到的参考资料，请直接以这些资料为准先给明确结论再简述关键机制；若资料未提及某细节请直接说明，禁止含糊推诿或反问要不要帮你再查，不使用 Markdown：\n{}",
+                    shared_ref.cfg.ai_system_prompt, shared_ref.cfg.ai_wiki_base_url, wiki_res.context_text
+                );
+                log_json(
+                    &shared_ref.redactor,
+                    "info",
+                    "ai wiki context attached",
+                    json!({
+                        "sender": sender_ref,
+                        "query": wiki_res.query,
+                        "terms": wiki_res.terms,
+                        "reason": intent.reason,
+                        "titles": titles_snap,
+                        "cached": wiki_res.cached
+                    }),
+                );
+            }
+        } else if let Some(ref pw) = prior_wiki_ref {
+            *wiki_method_ref.lock().unwrap() = "history_context".into();
+            let mut titles_guard = wiki_titles_ref.lock().unwrap();
+            for t in &pw.titles {
+                if !t.is_empty() && !titles_guard.contains(t) {
+                    titles_guard.push(t.clone());
+                }
+            }
+            let titles_snap = titles_guard.clone();
+            drop(titles_guard);
+            prompt_with_wiki = format!(
+                "{}\n\n以下是上一轮已从中文 Minecraft Wiki（{}）检索到的参考资料（仅在玩家追问上一轮话题如「确定吗/为什么/版本差异」时直接以此为依据给出明确答复；若玩家已切换话题则忽略，且禁止反问要不要再查）：\n{}",
+                shared_ref.cfg.ai_system_prompt, shared_ref.cfg.ai_wiki_base_url, pw.context_text
+            );
+            log_json(
+                &shared_ref.redactor,
+                "info",
+                "ai wiki context reused from history",
+                json!({ "sender": sender_ref, "titles": titles_snap }),
+            );
+        }
+
+        send_ai_request(
+            AiRequestOptions {
+                api_url: shared_ref.cfg.ai_api_url.clone(),
+                api_key: shared_ref.cfg.ai_api_key.clone(),
+                protocol: shared_ref.cfg.ai_protocol.clone(),
+                model: shared_ref.cfg.ai_model.clone(),
+                system_prompt: prompt_with_wiki,
+                messages: messages_ref,
+                reasoning_effort: shared_ref.cfg.ai_reasoning_effort.clone(),
+                service_tier: shared_ref.cfg.ai_service_tier.clone(),
+                max_tokens: 260,
+                timeout_ms: shared_ref.cfg.ai_timeout_ms,
+                stream: false,
+                allow_chat_fallback: None,
+                tools: None,
+                first_round_tool_choice: None,
+                downgrade_on_silent_tool_ignore: false,
+                max_tool_rounds: 0,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| (e.message, e.is_timeout))
+    };
+
+    let cache_key = format!(
+        "{}|{}|{}",
+        shared.cfg.ai_api_url, shared.cfg.ai_protocol, shared.cfg.ai_model
+    );
+
+    let ai_res = if shared.cfg.ai_wiki_mode == "auto" {
+        let auto_intent = extract_wiki_query(&content, "auto");
+        if let Some(ref cap) = cached_tool_cap {
+            if cap.mode == "pre_search" {
+                if let Some(ref intent) = auto_intent {
+                    log_json(
+                        &shared.redactor,
+                        "info",
+                        "ai tool calling skipped by circuit breaker, using pre-search wiki directly",
+                        json!({ "sender": sender, "reason": cap.reason, "query": intent.query }),
+                    );
+                }
+                run_pre_search(
+                    "auto".into(),
+                    Arc::clone(&shared),
+                    sender.clone(),
+                    content.clone(),
+                    messages.clone(),
+                    prior_wiki.clone(),
+                    Arc::clone(&wiki_titles),
+                    Arc::clone(&wiki_method),
+                    Arc::clone(&latest_wiki),
+                    Arc::clone(&notifier),
+                )
+                .await?
+            } else {
+                let effective_proto = if cap.mode == "chat_tools" {
+                    "openai_chat".to_string()
+                } else {
+                    shared.cfg.ai_protocol.clone()
+                };
+                run_auto_tool_mode(
+                    Arc::clone(&shared),
+                    &sender,
+                    &content,
+                    &messages,
+                    &effective_proto,
+                    auto_intent.is_some(),
+                    append_prior_wiki(&format!(
+                        "{}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（{}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后直接给出明确结论，禁止含糊推诿或在结尾反问要不要帮你再查，不使用 Markdown。普通闲聊无需调用。",
+                        shared.cfg.ai_system_prompt, shared.cfg.ai_wiki_base_url
+                    )),
+                    &cache_key,
+                    prior_wiki.clone(),
+                    Arc::clone(&wiki_titles),
+                    Arc::clone(&wiki_method),
+                    Arc::clone(&latest_wiki),
+                    Arc::clone(&notifier),
+                    run_pre_search,
+                )
+                .await?
+            }
+        } else {
+            run_auto_tool_mode(
+                Arc::clone(&shared),
+                &sender,
+                &content,
+                &messages,
+                &shared.cfg.ai_protocol.clone(),
+                auto_intent.is_some(),
+                append_prior_wiki(&format!(
+                    "{}\n\n你可以使用 search_minecraft_wiki 工具查询中文 Minecraft Wiki（{}）。遇到任何 Minecraft 机制、方块、物品、生物、合成、防怪或版本问题（包括俗称如小黑=末影人、半砖=台阶、小白=骷髅，以及结合上文的追问）时，必须先调用 search_minecraft_wiki 核实后直接给出明确结论，禁止含糊推诿或在结尾反问要不要帮你再查，不使用 Markdown。普通闲聊无需调用。",
+                    shared.cfg.ai_system_prompt, shared.cfg.ai_wiki_base_url
+                )),
+                &cache_key,
+                prior_wiki.clone(),
+                Arc::clone(&wiki_titles),
+                Arc::clone(&wiki_method),
+                Arc::clone(&latest_wiki),
+                Arc::clone(&notifier),
+                run_pre_search,
+            )
+            .await?
+        }
+    } else {
+        run_pre_search(
+            shared.cfg.ai_wiki_mode.clone(),
+            Arc::clone(&shared),
+            sender.clone(),
+            content.clone(),
+            messages.clone(),
+            prior_wiki.clone(),
+            Arc::clone(&wiki_titles),
+            Arc::clone(&wiki_method),
+            Arc::clone(&latest_wiki),
+            Arc::clone(&notifier),
+        )
+        .await?
+    };
+
+    if ai_res.reply.is_empty() {
+        return Err(("AI API returned empty content".into(), false));
+    }
+
+    if use_context {
+        let mut next_hist = history;
+        next_hist.push(ChatMessage {
+            role: "user".into(),
+            content: format!("[{}] {}", sender, content),
+        });
+        next_hist.push(ChatMessage {
+            role: "assistant".into(),
+            content: ai_res.reply.clone(),
+        });
+        let max_msgs = shared.cfg.ai_max_history * 2;
+        if next_hist.len() > max_msgs {
+            next_hist = next_hist[next_hist.len() - max_msgs..].to_vec();
+        }
+        let snap = latest_wiki.lock().unwrap().clone().or(prior_wiki);
+        shared.ai_state.lock().unwrap().histories.insert(
+            player_key,
+            PlayerAiHistory {
+                updated_at: Instant::now(),
+                messages: next_hist,
+                last_wiki: snap,
+            },
+        );
+    }
+
+    let titles = wiki_titles.lock().unwrap().clone();
+    let method = wiki_method.lock().unwrap().clone();
+    Ok((
+        ai_res.reply,
+        ai_res.protocol,
+        ai_res.fallback_used,
+        titles,
+        method,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_tool_mode<F, Fut>(
+    shared: Arc<SharedDaemon>,
+    sender: &str,
+    content: &str,
+    messages: &[ChatMessage],
+    effective_proto: &str,
+    has_auto_intent: bool,
+    tool_system_prompt: String,
+    cache_key: &str,
+    prior_wiki: Option<WikiSnapshot>,
+    wiki_titles: Arc<Mutex<Vec<String>>>,
+    wiki_method: Arc<Mutex<String>>,
+    latest_wiki: Arc<Mutex<Option<WikiSnapshot>>>,
+    notifier: Arc<ThinkingNotifier>,
+    run_pre_search: F,
+) -> std::result::Result<crate::ai::AiResponse, (String, bool)>
+where
+    F: FnOnce(
+        String,
+        Arc<SharedDaemon>,
+        String,
+        String,
+        Vec<ChatMessage>,
+        Option<WikiSnapshot>,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<String>>,
+        Arc<Mutex<Option<WikiSnapshot>>>,
+        Arc<ThinkingNotifier>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<crate::ai::AiResponse, (String, bool)>>,
+{
+    let focus_keywords = extract_focus_keywords(content);
+    let shared_cb = Arc::clone(&shared);
+    let sender_cb = sender.to_string();
+    let titles_cb = Arc::clone(&wiki_titles);
+    let method_cb = Arc::clone(&wiki_method);
+    let latest_cb = Arc::clone(&latest_wiki);
+    let notifier_cb = Arc::clone(&notifier);
+
+    let cb: ToolCallback<'_> = Box::new(move |tool_name: String, args: Value| {
+        let s_ref = Arc::clone(&shared_cb);
+        let snd = sender_cb.clone();
+        let fk = focus_keywords.clone();
+        let t_ref = Arc::clone(&titles_cb);
+        let m_ref = Arc::clone(&method_cb);
+        let l_ref = Arc::clone(&latest_cb);
+        let n_ref = Arc::clone(&notifier_cb);
+        Box::pin(async move {
+            if tool_name != "search_minecraft_wiki" {
+                return "未知工具".to_string();
+            }
+            let q = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if q.is_empty() {
+                return "查询关键词为空".to_string();
+            }
+            let n_inner = Arc::clone(&n_ref);
+            let wiki_res = search_minecraft_wiki(
+                &q,
+                WikiSearchOptions {
+                    base_url: &s_ref.cfg.ai_wiki_base_url,
+                    timeout_ms: s_ref.cfg.ai_wiki_timeout_ms,
+                    focus_keywords: Some(fk),
+                    ..Default::default()
+                },
+                move |_, _| {
+                    n_inner.notify_lookup();
+                },
+            )
+            .await;
+
+            *m_ref.lock().unwrap() = "tool_calling".into();
+            let mut tg = t_ref.lock().unwrap();
+            let mut page_titles = Vec::new();
+            for p in &wiki_res.pages {
+                if !p.title.is_empty() {
+                    page_titles.push(p.title.clone());
+                    if !tg.contains(&p.title) {
+                        tg.push(p.title.clone());
+                    }
+                }
+            }
+            let all_titles = tg.clone();
+            drop(tg);
+
+            if !wiki_res.context_text.is_empty() {
+                let mut lg = l_ref.lock().unwrap();
+                let merged = if let Some(ref prev) = *lg {
+                    format!("{}\n\n{}", prev.context_text, wiki_res.context_text)
+                } else {
+                    wiki_res.context_text.clone()
+                };
+                *lg = Some(WikiSnapshot {
+                    titles: all_titles,
+                    context_text: merged.chars().take(1500).collect(),
+                    updated_at: Instant::now(),
+                });
+            }
+
+            log_json(
+                &s_ref.redactor,
+                "info",
+                "ai wiki tool called",
+                json!({
+                    "sender": snd,
+                    "query": q,
+                    "terms": wiki_res.terms,
+                    "titles": page_titles,
+                    "cached": wiki_res.cached
+                }),
+            );
+
+            if !wiki_res.context_text.is_empty() {
+                wiki_res.context_text
+            } else {
+                format!("未在中文 Minecraft Wiki 找到与 \"{}\" 直接相关的词条。", q)
+            }
+        })
+    });
+
+    let opts = AiRequestOptions {
+        api_url: shared.cfg.ai_api_url.clone(),
+        api_key: shared.cfg.ai_api_key.clone(),
+        protocol: effective_proto.to_string(),
+        model: shared.cfg.ai_model.clone(),
+        system_prompt: tool_system_prompt,
+        messages: messages.to_vec(),
+        reasoning_effort: shared.cfg.ai_reasoning_effort.clone(),
+        service_tier: shared.cfg.ai_service_tier.clone(),
+        max_tokens: 260,
+        timeout_ms: shared.cfg.ai_timeout_ms,
+        stream: false,
+        allow_chat_fallback: None,
+        tools: Some(vec![mc_wiki_tool_def()]),
+        first_round_tool_choice: Some(if has_auto_intent {
+            "search_minecraft_wiki".into()
+        } else {
+            "auto".into()
+        }),
+        downgrade_on_silent_tool_ignore: effective_proto != "openai_chat",
+        max_tool_rounds: 2,
+    };
+
+    match send_ai_request(opts, Some(cb)).await {
+        Ok(res) => {
+            if res.tool_downgraded_from.as_deref() == Some("openai_responses")
+                && res.protocol == "openai_chat"
+            {
+                shared.ai_state.lock().unwrap().set_cached_tool_cap(
+                    cache_key.to_string(),
+                    "chat_tools",
+                    "responses_ignored_tools_chat_ok",
+                );
+                log_json(
+                    &shared.redactor,
+                    "info",
+                    "ai tool calling auto-downgraded from openai_responses to openai_chat",
+                    json!({ "sender": sender, "model": shared.cfg.ai_model }),
+                );
+            }
+            if has_auto_intent && res.tool_calls.is_empty() {
+                let reason = if res.tool_downgrade_attempted {
+                    format!(
+                        "responses_and_chat_{}",
+                        res.tool_downgrade_result.as_deref().unwrap_or("ignored")
+                    )
+                } else {
+                    "ignored_tools".to_string()
+                };
+                shared.ai_state.lock().unwrap().set_cached_tool_cap(
+                    cache_key.to_string(),
+                    "pre_search",
+                    &reason,
+                );
+                log_json(
+                    &shared.redactor,
+                    "warn",
+                    "ai tool calling returned 0 wiki calls for MC query, caching circuit breaker and falling back to pre-search wiki",
+                    json!({ "sender": sender, "protocol": res.protocol }),
+                );
+                return run_pre_search(
+                    "auto".into(),
+                    shared,
+                    sender.to_string(),
+                    content.to_string(),
+                    messages.to_vec(),
+                    prior_wiki,
+                    wiki_titles,
+                    wiki_method,
+                    latest_wiki,
+                    notifier,
+                )
+                .await;
+            }
+            Ok(res)
+        }
+        Err(err) if err.tools_unsupported => {
+            shared.ai_state.lock().unwrap().set_cached_tool_cap(
+                cache_key.to_string(),
+                "pre_search",
+                "tools_unsupported",
+            );
+            log_json(
+                &shared.redactor,
+                "warn",
+                "ai tool calling unsupported, caching circuit breaker and falling back to pre-search wiki",
+                json!({ "sender": sender, "protocol": err.protocol, "error": err.message }),
+            );
+            run_pre_search(
+                "auto".into(),
+                shared,
+                sender.to_string(),
+                content.to_string(),
+                messages.to_vec(),
+                prior_wiki,
+                wiki_titles,
+                wiki_method,
+                latest_wiki,
+                notifier,
+            )
+            .await
+        }
+        Err(err) => Err((err.message, err.is_timeout)),
+    }
+}
+
+fn reconnect_delay_ms(cfg: &BotConfig, attempt: u32) -> u64 {
+    let exp = attempt.saturating_sub(1).min(10);
+    let factor = 1u64 << exp;
+    let base = cfg
+        .reconnect_initial_ms
+        .saturating_mul(factor)
+        .min(cfg.reconnect_max_ms);
+    let jitter = if cfg.reconnect_jitter_ms > 0 {
+        rand::thread_rng().gen_range(0..=cfg.reconnect_jitter_ms)
+    } else {
+        0
+    };
+    base.saturating_add(jitter).min(cfg.reconnect_max_ms)
+}
+
+#[cfg(unix)]
+async fn run_control_server(shared: Arc<SharedDaemon>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let sock_path = &shared.cfg.control_socket;
+    if let Some(parent) = sock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if sock_path.exists() {
+        let _ = fs::remove_file(sock_path);
+    }
+    let listener = UnixListener::bind(sock_path)?;
+    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o660));
+    log_json(
+        &shared.redactor,
+        "info",
+        "control socket listening",
+        json!({ "controlSocket": sock_path.display().to_string() }),
+    );
+
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                if shared.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                log_json(
+                    &shared.redactor,
+                    "warn",
+                    "control socket accept error",
+                    json!({ "error": e.to_string() }),
+                );
+                sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+
+        let shared_c = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut rx = shared_c.event_broadcast.subscribe();
+            let mut subscribed = false;
+            let mut line = String::new();
+
+            loop {
+                line.clear();
+                tokio::select! {
+                    read_res = reader.read_line(&mut line) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if line.len() > CONTROL_LINE_LIMIT {
+                                    let resp = json!({ "id": null, "ok": false, "error": "control request is too large" });
+                                    let _ = write_half.write_all(format!("{}\n", resp).as_bytes()).await;
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let resp = match serde_json::from_str::<Value>(trimmed) {
+                                    Ok(req) => handle_control_request(&shared_c, &req, &mut subscribed).await,
+                                    Err(e) => json!({ "id": null, "ok": false, "error": format!("invalid JSON request: {}", e) }),
+                                };
+                                let redacted = shared_c.redactor.redact_value(&resp);
+                                if write_half.write_all(format!("{}\n", redacted).as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    evt = rx.recv(), if subscribed => {
+                        match evt {
+                            Ok(payload) => {
+                                if write_half.write_all(format!("{}\n", payload).as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_control_server(_shared: Arc<SharedDaemon>) -> Result<()> {
+    futures_util::future::pending::<()>().await;
+    Ok(())
+}
+
+fn validate_control_text(cfg: &BotConfig, value: Option<&str>) -> Result<String> {
+    let text = value.ok_or_else(|| anyhow!("text is required"))?;
+    if text.is_empty() {
+        bail!("text is required");
+    }
+    if text.chars().count() > cfg.control_max_text {
+        bail!(
+            "text is too long; maximum is {} characters",
+            cfg.control_max_text
+        );
+    }
+    if text.contains('\r') || text.contains('\n') || text.contains('\0') {
+        bail!("text cannot contain newlines or NUL characters");
+    }
+    if text.trim().is_empty() {
+        bail!("text cannot be blank");
+    }
+    Ok(text.to_string())
+}
+
+async fn handle_control_request(
+    shared: &Arc<SharedDaemon>,
+    req: &Value,
+    subscribed: &mut bool,
+) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let op = req
+        .get("op")
+        .or_else(|| req.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match op {
+        "say" | "chat" => match validate_control_text(&shared.cfg, req.get("text").and_then(Value::as_str)) {
+            Ok(text) => {
+                if text.trim_start().starts_with('/') {
+                    return json!({
+                        "id": id,
+                        "ok": false,
+                        "error": "chat text starting with / is a Minecraft command; use command instead"
+                    });
+                }
+                match shared.send_mc_chat(text.clone()).await {
+                    Ok(()) => json!({ "id": id, "ok": true, "op": "say", "text": text }),
+                    Err(e) => json!({ "id": id, "ok": false, "error": e.to_string() }),
+                }
+            }
+            Err(e) => json!({ "id": id, "ok": false, "error": e.to_string() }),
+        },
+        "command" => {
+            let raw = req
+                .get("text")
+                .or_else(|| req.get("command"))
+                .and_then(Value::as_str);
+            match validate_control_text(&shared.cfg, raw) {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    let norm = if trimmed.starts_with('/') {
+                        trimmed.to_string()
+                    } else {
+                        format!("/{}", trimmed)
+                    };
+                    if norm == "/" {
+                        return json!({ "id": id, "ok": false, "error": "Minecraft command cannot be empty" });
+                    }
+                    match shared.send_mc_command(norm.clone()).await {
+                        Ok(()) => json!({ "id": id, "ok": true, "op": "command", "command": norm }),
+                        Err(e) => json!({ "id": id, "ok": false, "error": e.to_string() }),
+                    }
+                }
+                Err(e) => json!({ "id": id, "ok": false, "error": e.to_string() }),
+            }
+        }
+        "status" => {
+            let snap = shared.status_snapshot_json().await;
+            json!({ "id": id, "ok": true, "op": "status", "status": snap })
+        }
+        "subscribe" => {
+            *subscribed = true;
+            let snap = shared.status_snapshot_json().await;
+            json!({ "id": id, "ok": true, "op": "subscribe", "status": snap })
+        }
+        "clear_ai_history" => {
+            let cleared = {
+                let mut st = shared.ai_state.lock().unwrap();
+                let n = st.histories.len();
+                st.histories.clear();
+                st.tool_cap_cache.clear();
+                n
+            };
+            log_json(
+                &shared.redactor,
+                "info",
+                "ai conversation histories cleared",
+                json!({ "cleared": cleared }),
+            );
+            json!({ "id": id, "ok": true, "op": "clear_ai_history", "cleared": cleared })
+        }
+        other => json!({
+            "id": id,
+            "ok": false,
+            "error": format!("unknown operation: {}", if other.is_empty() { "(missing)" } else { other })
+        }),
+    }
+}
+
+pub async fn run_daemon() -> Result<()> {
+    let cfg = BotConfig::from_env()?;
+    let redactor = Redactor::from_config(&cfg);
+    let (event_tx, _) = broadcast::channel::<Value>(256);
+
+    let shared = Arc::new(SharedDaemon {
+        status: RwLock::new(BotStatus::new(&cfg)),
+        cfg,
+        redactor,
+        status_dirty: AtomicBool::new(true),
+        status_warn_shown: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+        halted_on_kick: AtomicBool::new(false),
+        active_cmd_tx: RwLock::new(None),
+        event_broadcast: event_tx,
+        ai_state: Mutex::new(AiRuntimeState::new()),
+        bot_yaw_pitch: Mutex::new((0.0, 0.0)),
+    });
+
+    shared.flush_status(true).await;
+
+    // Periodic status flusher (dirty-flag atomic write)
+    let shared_flush = Arc::clone(&shared);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(
+            shared_flush.cfg.status_interval_ms.max(1000),
+        ));
+        loop {
+            interval.tick().await;
+            if shared_flush.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            shared_flush.flush_status(false).await;
+        }
+    });
+
+    // Control Unix socket server
+    let shared_ctrl = Arc::clone(&shared);
+    tokio::spawn(async move {
+        if let Err(e) = run_control_server(Arc::clone(&shared_ctrl)).await {
+            log_json(
+                &shared_ctrl.redactor,
+                "error",
+                "control socket server error",
+                json!({ "error": e.to_string() }),
+            );
+        }
+    });
+
+    // Graceful shutdown listener
+    let shared_sig = Arc::clone(&shared);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_shutdown_signal().await;
+        shared_sig.stopping.store(true, Ordering::Release);
+        {
+            let mut st = shared_sig.status.write().await;
+            st.status = "stopping".into();
+        }
+        shared_sig.flush_status(true).await;
+        if let Some(ref tx) = *shared_sig.active_cmd_tx.read().await {
+            let _ = tx.send(McCommand::Disconnect);
+        }
+        let _ = shutdown_tx.send(true);
+    });
+
+    // Main connection + reconnect loop
+    loop {
+        if shared.stopping.load(Ordering::Acquire) {
+            break;
+        }
+
+        let attempt = {
+            let mut st = shared.status.write().await;
+            st.status = "connecting".into();
+            st.next_reconnect_at = None;
+            st.reconnect_attempt += 1;
+            st.reconnect_attempt
+        };
+        shared.flush_status(true).await;
+        shared.broadcast_event(json!({
+            "event": "status",
+            "status": shared.status_snapshot_json().await
+        }));
+        log_json(
+            &shared.redactor,
+            "info",
+            "connecting to minecraft server",
+            json!({
+                "host": shared.cfg.host,
+                "port": shared.cfg.port,
+                "username": shared.cfg.username,
+                "auth": shared.cfg.auth,
+                "version": shared.cfg.version,
+                "attempt": attempt
+            }),
+        );
+
+        let (mc_evt_tx, mut mc_evt_rx) = mpsc::unbounded_channel::<McEvent>();
+        let (mc_cmd_tx, mc_cmd_rx) = mpsc::unbounded_channel::<McCommand>();
+        *shared.active_cmd_tx.write().await = Some(mc_cmd_tx.clone());
+
+        let connect_opts = ConnectOptions {
+            host: shared.cfg.host.clone(),
+            port: shared.cfg.port,
+            username: shared.cfg.username.clone(),
+            version: shared.cfg.version.clone(),
+            physics_enabled: shared.cfg.physics_enabled,
+            debug_packets: shared.cfg.debug_packets,
+        };
+
+        let mut session_handle = tokio::spawn(run_session(connect_opts, mc_evt_tx, mc_cmd_rx));
+        let mut login_sent_this_session = false;
+        let mut kicked_this_session = false;
+        let mut last_kick_packets: Vec<PacketDebugEntry> = Vec::new();
+        let mut anti_afk_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+        let session_result: Result<bool> = loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    let _ = mc_cmd_tx.send(McCommand::Disconnect);
+                    session_handle.abort();
+                    break Ok(false);
+                }
+                evt = mc_evt_rx.recv() => {
+                    let Some(ev) = evt else {
+                        break match (&mut session_handle).await {
+                            Ok(r) => r,
+                            Err(e) => Err(anyhow!("session task panicked: {}", e)),
+                        };
+                    };
+                    match ev {
+                        McEvent::Login { username, uuid, protocol, world } => {
+                            {
+                                let mut st = shared.status.write().await;
+                                st.bot_username = username.clone();
+                                st.bot_uuid = Some(uuid.clone());
+                                st.status = "logged_in".into();
+                                st.last_error = None;
+                                if world.is_some() {
+                                    st.world = world;
+                                }
+                            }
+                            shared.flush_status(true).await;
+                            log_json(
+                                &shared.redactor,
+                                "info",
+                                "minecraft login completed",
+                                json!({ "username": username, "uuid": uuid, "protocol": protocol }),
+                            );
+                        }
+                        McEvent::Spawn { x, y, z, yaw, pitch, world } => {
+                            *shared.bot_yaw_pitch.lock().unwrap() = (yaw, pitch);
+                            {
+                                let mut st = shared.status.write().await;
+                                st.status = "online".into();
+                                if st.connected_at.is_none() {
+                                    st.connected_at = Some(now_iso());
+                                }
+                                st.disconnected_at = None;
+                                st.next_reconnect_at = None;
+                                st.reconnect_attempt = 0;
+                                st.last_error = None;
+                                st.kicked_reason = None;
+                                if world.is_some() {
+                                    st.world = world;
+                                }
+                                st.position = Some(PositionState {
+                                    x: (x * 100.0).round() / 100.0,
+                                    y: (y * 100.0).round() / 100.0,
+                                    z: (z * 100.0).round() / 100.0,
+                                });
+                            }
+                            shared.flush_status(true).await;
+                            shared.broadcast_event(json!({
+                                "event": "status",
+                                "status": shared.status_snapshot_json().await
+                            }));
+                            log_json(&shared.redactor, "info", "minecraft spawn completed", json!({}));
+
+                            // Schedule /l server login once per session
+                            if !login_sent_this_session {
+                                if let Some(ref pwd) = shared.cfg.login_password {
+                                    login_sent_this_session = true;
+                                    let s_login = Arc::clone(&shared);
+                                    let cmd_str = format!("{} {}", shared.cfg.login_command, pwd);
+                                    let cmd_name = shared.cfg.login_command.clone();
+                                    let delay = Duration::from_millis(shared.cfg.login_delay_ms);
+                                    tokio::spawn(async move {
+                                        sleep(delay).await;
+                                        if s_login.stopping.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        match s_login.send_mc_chat(cmd_str).await {
+                                            Ok(()) => log_json(
+                                                &s_login.redactor,
+                                                "info",
+                                                "server login command sent",
+                                                json!({ "command": cmd_name }),
+                                            ),
+                                            Err(e) => log_json(
+                                                &s_login.redactor,
+                                                "warn",
+                                                "server login command failed",
+                                                json!({ "command": cmd_name, "error": e.to_string() }),
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+
+                            // Schedule Anti-AFK ONLY when physics_enabled && anti_afk
+                            if shared.cfg.anti_afk && shared.cfg.physics_enabled && anti_afk_handle.is_none() {
+                                let s_afk = Arc::clone(&shared);
+                                let tx_afk = mc_cmd_tx.clone();
+                                let first_delay = if shared.cfg.login_password.is_some() {
+                                    shared.cfg.anti_afk_interval_ms.max(shared.cfg.login_delay_ms + 5000)
+                                } else {
+                                    shared.cfg.anti_afk_interval_ms
+                                };
+                                anti_afk_handle = Some(tokio::spawn(async move {
+                                    let mut wait_ms = first_delay;
+                                    loop {
+                                        let jitter: u64 = rand::thread_rng().gen_range(0..5000);
+                                        sleep(Duration::from_millis((wait_ms + jitter).max(1000))).await;
+                                        if s_afk.stopping.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let (yaw, pitch) = {
+                                            let mut yp = s_afk.bot_yaw_pitch.lock().unwrap();
+                                            let mut rng = rand::thread_rng();
+                                            let sign = if rng.gen_bool(0.5) { -1.0f32 } else { 1.0f32 };
+                                            let dyaw = sign * rng.gen_range(4.5f32..14.0f32);
+                                            let dpitch = rng.gen_range(-3.5f32..3.5f32);
+                                            yp.0 = (yp.0 + dyaw).rem_euclid(360.0);
+                                            yp.1 = (yp.1 + dpitch).clamp(-60.0, 60.0);
+                                            *yp
+                                        };
+                                        if tx_afk.send(McCommand::Look { yaw, pitch }).is_err() {
+                                            break;
+                                        }
+                                        wait_ms = s_afk.cfg.anti_afk_interval_ms;
+                                    }
+                                }));
+                            }
+                        }
+                        McEvent::Position { x, y, z, yaw, pitch } => {
+                            *shared.bot_yaw_pitch.lock().unwrap() = (yaw, pitch);
+                            let mut st = shared.status.write().await;
+                            st.position = Some(PositionState {
+                                x: (x * 100.0).round() / 100.0,
+                                y: (y * 100.0).round() / 100.0,
+                                z: (z * 100.0).round() / 100.0,
+                            });
+                            shared.mark_dirty();
+                        }
+                        McEvent::WorldChanged { world } => {
+                            let mut st = shared.status.write().await;
+                            st.world = Some(world);
+                            shared.mark_dirty();
+                        }
+                        McEvent::PlayersUpdated { players, bot_latency_ms } => {
+                            let mut st = shared.status.write().await;
+                            st.online_players = Some(players.len());
+                            st.visible_players = players.into_iter().take(100).collect();
+                            if bot_latency_ms.is_some() {
+                                st.latency_ms = bot_latency_ms;
+                            }
+                            shared.mark_dirty();
+                        }
+                        McEvent::Chat { plain_text, json_message, position, sender } => {
+                            let clean: String = shared
+                                .redactor
+                                .redact_str(&plain_text.replace(['\r', '\n'], " "))
+                                .chars()
+                                .take(shared.cfg.control_max_text)
+                                .collect();
+                            if !clean.is_empty() {
+                                let evt_json = json!({
+                                    "event": "message",
+                                    "time": now_iso(),
+                                    "text": clean,
+                                    "position": position,
+                                    "sender": sender,
+                                    "verified": false
+                                });
+                                shared.broadcast_event(evt_json.clone());
+                                log_json(&shared.redactor, "info", "minecraft message received", evt_json);
+                                handle_ai_whisper(Arc::clone(&shared), plain_text, json_message);
+                            }
+                        }
+                        McEvent::Kicked { reason, last_packets } => {
+                            kicked_this_session = true;
+                            last_kick_packets = last_packets.clone();
+                            let clean_reason = shared.redactor.redact_str(&reason);
+                            {
+                                let mut st = shared.status.write().await;
+                                st.status = "kicked".into();
+                                st.kicked_reason = Some(clean_reason.clone());
+                                if shared.cfg.stop_on_kick {
+                                    shared.halted_on_kick.store(true, Ordering::Release);
+                                    st.next_reconnect_at = None;
+                                }
+                            }
+                            shared.flush_status(true).await;
+                            shared.broadcast_event(json!({
+                                "event": "status",
+                                "status": shared.status_snapshot_json().await
+                            }));
+                            let mut details = json!({
+                                "reason": clean_reason,
+                                "stopOnKick": shared.cfg.stop_on_kick
+                            });
+                            if shared.cfg.debug_packets {
+                                details["lastPackets"] = serde_json::to_value(&last_packets).unwrap_or(Value::Null);
+                            }
+                            log_json(&shared.redactor, "warn", "minecraft server kicked the bot", details);
+                        }
+                        McEvent::PacketDebug(entry) => {
+                            log_json(
+                                &shared.redactor,
+                                "info",
+                                "packet",
+                                serde_json::to_value(entry).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(h) = anti_afk_handle.take() {
+            h.abort();
+        }
+        *shared.active_cmd_tx.write().await = None;
+
+        if let Err(err) = session_result {
+            let msg = shared.redactor.redact_str(&err.to_string());
+            {
+                let mut st = shared.status.write().await;
+                st.status = "error".into();
+                st.last_error = Some(msg.clone());
+            }
+            log_json(
+                &shared.redactor,
+                "error",
+                "minecraft client error",
+                json!({ "error": msg, "version": shared.cfg.version }),
+            );
+        }
+
+        // Session ended cleanup
+        let stop_after_kick =
+            kicked_this_session && shared.cfg.stop_on_kick && !shared.stopping.load(Ordering::Acquire);
+        {
+            let mut st = shared.status.write().await;
+            st.disconnected_at = Some(now_iso());
+            st.connected_at = None;
+            st.latency_ms = None;
+            st.online_players = None;
+            st.visible_players.clear();
+            st.world = None;
+            st.position = None;
+            if shared.stopping.load(Ordering::Acquire) {
+                st.status = "stopped".into();
+            } else if stop_after_kick {
+                shared.halted_on_kick.store(true, Ordering::Release);
+                st.status = "kicked".into();
+                st.next_reconnect_at = None;
+            } else if st.status != "error" {
+                st.status = "offline".into();
+            }
+        }
+        shared.flush_status(true).await;
+        shared.broadcast_event(json!({
+            "event": "status",
+            "status": shared.status_snapshot_json().await
+        }));
+        let mut end_details = json!({
+            "stopOnKick": stop_after_kick,
+            "autoReconnect": shared.cfg.auto_reconnect
+        });
+        if shared.cfg.debug_packets && !last_kick_packets.is_empty() {
+            end_details["lastPackets"] =
+                serde_json::to_value(&last_kick_packets).unwrap_or(Value::Null);
+        }
+        log_json(&shared.redactor, "info", "minecraft connection ended", end_details);
+
+        if shared.stopping.load(Ordering::Acquire) {
+            break;
+        }
+        if stop_after_kick {
+            log_json(
+                &shared.redactor,
+                "warn",
+                "auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect",
+                json!({}),
+            );
+            // Keep process alive for inspection until SIGTERM/SIGINT
+            let _ = shutdown_rx.changed().await;
+            break;
+        }
+        if !shared.cfg.auto_reconnect {
+            log_json(
+                &shared.redactor,
+                "warn",
+                "auto-reconnect disabled (MC_AUTO_RECONNECT=false); restart service to reconnect",
+                json!({}),
+            );
+            let _ = shutdown_rx.changed().await;
+            break;
+        }
+
+        let delay_ms = reconnect_delay_ms(&shared.cfg, attempt.max(1));
+        let next_at = (Utc::now() + chrono::Duration::milliseconds(delay_ms as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        {
+            let mut st = shared.status.write().await;
+            st.status = "reconnecting".into();
+            st.next_reconnect_at = Some(next_at);
+        }
+        shared.flush_status(true).await;
+        log_json(
+            &shared.redactor,
+            "info",
+            "scheduled reconnect",
+            json!({ "delaySeconds": (delay_ms + 999) / 1000, "attempt": attempt }),
+        );
+
+        tokio::select! {
+            _ = sleep(Duration::from_millis(delay_ms)) => {}
+            _ = shutdown_rx.changed() => { break; }
+        }
+    }
+
+    // Cleanup control socket on exit
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(&shared.cfg.control_socket);
+    }
+    {
+        let mut st = shared.status.write().await;
+        st.status = "stopped".into();
+    }
+    shared.flush_status(true).await;
+    Ok(())
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_path_exists(_p: &Path) {}
