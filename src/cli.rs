@@ -17,6 +17,8 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const REFRESH_MS: u64 = 2000;
