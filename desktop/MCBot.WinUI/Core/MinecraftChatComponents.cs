@@ -29,8 +29,7 @@ public sealed record MinecraftChatParseOptions
     public int MaxSpans { get; init; } = 2048;
     public int MaxHoverTextLength { get; init; } = 4096;
     public int MaxEventLength { get; init; } = 4096;
-    // Callers can supply a local, trusted language table. No translations are
-    // fetched. Missing keys may carry their own fallback or format string.
+    // Optional overrides take precedence over the bundled Java language table.
     public IReadOnlyDictionary<string, string>? Translations { get; init; }
 }
 
@@ -120,6 +119,12 @@ public static class MinecraftChatParser
             owner.TextRemaining -= count;
         }
     }
+
+    private static readonly Lazy<Dictionary<string,string>> Chinese = new(() =>
+    {
+        using var stream=typeof(MinecraftChatParser).Assembly.GetManifestResourceStream("MCBot.zh_cn.json");
+        return JsonSerializer.Deserialize<Dictionary<string,string>>(stream!)!;
+    });
 
     private sealed class Reader(Limits limits, IReadOnlyDictionary<string, string>? translations)
     {
@@ -259,6 +264,10 @@ public static class MinecraftChatParser
             }
             string? template = null;
             if (translations != null) translations.TryGetValue(key, out template);
+            // Keep custom server formatting for ordinary player messages.
+            if(key is "chat.type.text" or "chat.type.announcement" or "chat.type.emote")
+                template ??= String(element,"fallback");
+            template ??= Chinese.Value.GetValueOrDefault(key);
             template ??= String(element, "fallback") ?? DefaultTemplate(key, arguments.Count);
             if (template == null)
             {

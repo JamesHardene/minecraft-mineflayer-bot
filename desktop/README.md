@@ -22,6 +22,10 @@ cargo test --locked
 | MCBot_lite.exe | 优先使用已安装的 .NET 10 和 Windows App Runtime 1.8。缺少时下载并验证 SHA-256，Windows App Runtime 安装可能受系统权限限制。 |
 | MCBot.exe | 随程序提供 .NET 和 Windows App Runtime。 |
 
+## 聊天语言
+
+构建脚本会执行 `./prepare-language.ps1`，按 Java 版 26.1.2 资源索引 30 中的对象 ID 查找简体中文资源。优先复用 Minecraft 本地缓存，缺失时从 Mojang 官方资源服务器下载并校验 SHA-256。只有聊天相关词条会嵌入程序，运行时无需访问翻译服务。直接运行 dotnet 命令前请先在 desktop 目录执行该脚本。
+
 ## 代码与测试
 
 - [MCBot.WinUI](MCBot.WinUI) 包含桌面界面、配置、聊天、日志和更新检查。

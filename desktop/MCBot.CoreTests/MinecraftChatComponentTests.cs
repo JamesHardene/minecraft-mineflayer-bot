@@ -9,6 +9,13 @@ internal static class MinecraftChatComponentTests
         MinecraftChatDocument Parse(string json, MinecraftChatParseOptions? options = null) => MinecraftChatParser.Parse(json, options);
 
         Check("string root", Parse("\"你好，Minecraft\"").PlainText == "你好，Minecraft");
+        var progress=Parse("""{"translate":"chat.type.advancement.task","with":[{"text":"Alex","click_event":{"action":"suggest_command","command":"/msg Alex "}},{"translate":"chat.square_brackets","color":"green","with":[{"translate":"advancements.story.mine_stone.title"}],"hover_event":{"action":"show_text","value":{"translate":"advancements.story.mine_stone.description"}}}]}""");
+        Check("official advancement",progress.PlainText=="Alex取得了进度[石器时代]");
+        Check("localized hover and player click",progress.Spans.Any(s=>s.Text=="石器时代"&&s.Style.Color=="green"&&s.HoverText=="用你的新镐挖掘石头")&&progress.Spans.Any(s=>s.Text=="Alex"&&s.ClickEvent?.Value=="/msg Alex "));
+        Check("official upgrade",Parse("""{"translate":"advancements.story.upgrade_tools.title"}""").PlainText=="获得升级");
+        Check("fall death",Parse("""{"translate":"death.fell.accident.generic","with":["Alex"]}""").PlainText=="Alex从高处摔了下来");
+        Check("mob death",Parse("""{"translate":"death.attack.mob","with":["Alex",{"translate":"entity.minecraft.zombie"}]}""").PlainText=="Alex被僵尸杀死了");
+        Check("item death",Parse("""{"translate":"death.attack.player.item","with":["Alex","Steve",{"translate":"item.minecraft.diamond_sword"}]}""").PlainText=="Alex被Steve用钻石剑杀死了");
         Check("numeric root", Parse("123").PlainText == "123");
         Check("boolean root", Parse("true").PlainText == "true");
         Check("empty object", Parse("{}").PlainText == "");

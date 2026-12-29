@@ -14,6 +14,7 @@ $publish = Join-Path $repository 'dist\MCBot-WinUI'
 $backend = Join-Path $repository 'artifacts\winui\backend\mcbot-core.exe'
 $cargo = Get-Command cargo -ErrorAction Stop
 if ($Proxy) { $env:HTTP_PROXY = $Proxy; $env:HTTPS_PROXY = $Proxy }
+& (Join-Path $PSScriptRoot 'prepare-language.ps1')
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 if (Test-Path -LiteralPath $DotNet) { $DotNet = (Resolve-Path -LiteralPath $DotNet).Path }
 
@@ -44,6 +45,7 @@ if($Lite -or $Full){
     Write-Output $work.FullName
     $source=New-Item -ItemType Directory -Path (Join-Path $work 'MCBot.WinUI')
     Copy-Item (Join-Path $PSScriptRoot 'global.json') $work
+    Copy-Item (Join-Path $PSScriptRoot 'zh_cn.json') $work
     Get-ChildItem (Split-Path $project -Parent) -Exclude bin,obj | ForEach-Object {Copy-Item -LiteralPath $_.FullName -Destination $source.FullName -Recurse}
     $project=Join-Path $source 'MCBot.WinUI.csproj'
     $publish=Join-Path $work 'app'

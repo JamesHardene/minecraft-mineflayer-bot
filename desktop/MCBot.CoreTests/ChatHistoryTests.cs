@@ -181,6 +181,17 @@ internal static class ChatHistoryTests
         input.Reset();input.PreviewEnter();
         Check("focus reset clears input latches",input.CanSendEnter(false,false));
         Check("validation rejects newline paste",ChatInputState.ValidateMessage("line\nline")!=null);
+        var recall=new ChatInputState();
+        Check("empty recall ignores arrows",recall.Recall(true,"draft")==null&&recall.Recall(false,"draft")==null);
+        recall.Remember("你好");recall.Remember("/list");
+        Check("previous input",recall.Recall(true,"草稿")=="/list"&&recall.Recall(true,"/list")=="你好");
+        Check("oldest boundary",recall.Recall(true,"你好")==null);
+        recall.CompositionStarted();
+        Check("IME uses arrows",recall.Recall(false,"你好")==null);
+        recall.CompositionEnded();recall.CompleteInputTurn();
+        Check("next and restore draft",recall.Recall(false,"你好")=="/list"&&recall.Recall(false,"/list")=="草稿"&&recall.Recall(false,"草稿")==null);
+        recall.ClearRecall();
+        Check("clear recall",recall.Recall(true,"")==null);
         Check("validation accepts maximum single line",ChatInputState.ValidateMessage(new string('x',256))==null);
     }
 }

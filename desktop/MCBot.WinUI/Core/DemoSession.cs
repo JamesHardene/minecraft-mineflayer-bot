@@ -102,7 +102,8 @@ public sealed class DemoSession
             {
                 var raw=message.TryGetProperty("component",out var component)?component.GetRawText():null;
                 var rich=MinecraftChatParser.TryParse(raw,out var document)?document:null;
-                var text=ReadString(message,"text")??rich?.PlainText;
+                var text=rich is {IsTruncated:false} && !string.IsNullOrWhiteSpace(rich.PlainText)
+                    ? rich.PlainText : ReadString(message,"text")??rich?.PlainText;
                 if(string.IsNullOrWhiteSpace(text))return;
                 var sender=ReadString(message,"sender")??"server";
                 var time=DateTimeOffset.TryParse(ReadString(message,"time"),out var parsedTime)?parsedTime:DateTimeOffset.Now;

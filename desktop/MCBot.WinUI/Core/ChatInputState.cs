@@ -8,6 +8,33 @@ public sealed class ChatInputState
     private bool enterDown;
     private bool suppressEnter;
     private bool compositionEndPending;
+    private readonly List<string> sent=[];
+    private int cursor;
+    private string draft="";
+    public void ClearRecall()
+    {
+        sent.Clear();
+        FinishRecall();
+    }
+    public void FinishRecall(){cursor=sent.Count;draft="";}
+    public void Remember(string text)
+    {
+        if(sent.Count==100)sent.RemoveAt(0);
+        sent.Add(text);
+        FinishRecall();
+    }
+    public string? Recall(bool older,string current)
+    {
+        if(IsComposing||compositionEndPending)return null;
+        if(older)
+        {
+            if(cursor==0)return null;
+            if(cursor==sent.Count)draft=current;
+            return sent[--cursor];
+        }
+        if(cursor==sent.Count)return null;
+        return ++cursor==sent.Count?draft:sent[cursor];
+    }
     public void CompositionStarted() => IsComposing=true;
     public void CompositionEnded()
     {

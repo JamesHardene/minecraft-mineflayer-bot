@@ -32,6 +32,7 @@
   <ItemGroup>
     <Content Include="$(DesktopBackend)" Link="backend\mcbot-core.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(DesktopBackend)')" />
     <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../zh_cn.json" LogicalName="MCBot.zh_cn.json" />
   </ItemGroup>
   <Target Name="PublishWinUIResources" AfterTargets="Publish">
     <ItemGroup>

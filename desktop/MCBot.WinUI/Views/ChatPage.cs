@@ -35,6 +35,13 @@ public sealed partial class ChatPage : Page
     private readonly ListView messages;
     private readonly TextBox input=new(){PlaceholderText="输入消息…",AcceptsReturn=false,TextWrapping=TextWrapping.NoWrap,MaxLength=256,VerticalAlignment=VerticalAlignment.Center};
     private readonly ChatInputState inputState=new();
+    private (string Host,string Port,string User)? recallScope;
+    private (string Host,string Port,string User) EnsureRecallScope()
+    {
+        var scope=(App.Settings.Get("MC_HOST"),App.Settings.Get("MC_PORT"),App.Settings.Get("MC_USERNAME"));
+        if(recallScope!=scope){inputState.ClearRecall();recallScope=scope;}
+        return scope;
+    }
     private readonly Button send=Ui.Button("发送","\uE724",true);
     private readonly Button historyButton=Ui.Button("查找历史","\uE721");
     private readonly Button returnLive=Ui.Button("返回对话","\uE72B");
@@ -231,15 +238,24 @@ public sealed partial class ChatPage : Page
             inputState.CompositionEnded();
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,inputState.CompleteInputTurn);
         };
-        input.PreviewKeyDown+=(_,e)=>{if(e.Key==VirtualKey.Enter)inputState.PreviewEnter();};
+        static bool HasModifiers()=>new[]{VirtualKey.Shift,VirtualKey.Control,VirtualKey.Menu,VirtualKey.LeftWindows,VirtualKey.RightWindows}
+            .Any(key=>(InputKeyboardSource.GetKeyStateForCurrentThread(key)&CoreVirtualKeyStates.Down)!=0);
+        input.PreviewKeyDown+=(_,e)=>
+        {
+            if(e.Key==VirtualKey.Enter)inputState.PreviewEnter();
+            if(e.Key is not (VirtualKey.Up or VirtualKey.Down)||HasModifiers()||sending||historyMode)return;
+            EnsureRecallScope();
+            if(inputState.Recall(e.Key==VirtualKey.Up,input.Text) is not {} recalled)return;
+            e.Handled=true;
+            input.Text=recalled;
+            input.Select(recalled.Length,0);
+        };
         // TextBox can mark Enter handled internally. Receive that routed event
         // while leaving candidate confirmation to the active input method.
         input.AddHandler(UIElement.KeyDownEvent,new KeyEventHandler((_,e)=>
         {
             if(e.Key!=VirtualKey.Enter)return;
-            var modifiers=new[]{VirtualKey.Shift,VirtualKey.Control,VirtualKey.Menu,VirtualKey.LeftWindows,VirtualKey.RightWindows}
-                .Any(key=>(InputKeyboardSource.GetKeyStateForCurrentThread(key)&CoreVirtualKeyStates.Down)!=0);
-            if(inputState.CanSendEnter(modifiers,e.KeyStatus.WasKeyDown||e.KeyStatus.RepeatCount>1))
+            if(inputState.CanSendEnter(HasModifiers(),e.KeyStatus.WasKeyDown||e.KeyStatus.RepeatCount>1))
             {e.Handled=true;Send();}
         }),true);
         input.AddHandler(UIElement.KeyUpEvent,new KeyEventHandler((_,e)=>{if(e.Key==VirtualKey.Enter)inputState.ReleaseEnter();}),true);
@@ -316,7 +332,10 @@ public sealed partial class ChatPage : Page
         Refresh();
         try
         {
-            await App.Session.SendAsync(App.Settings.Get("MC_USERNAME"),text);
+            var scope=EnsureRecallScope();
+            await App.Session.SendAsync(scope.User,text);
+            inputState.FinishRecall();
+            if(scope==EnsureRecallScope()&&!App.Session.History.ContainsSensitiveContent(text))inputState.Remember(text);
             if(!historyMode&&inputVersion==clearedVersion&&App.Session.History.PersistenceWarning==null)notice.IsOpen=false;
             RefreshPersistenceWarning();
         }
@@ -394,6 +413,7 @@ public sealed partial class ChatPage : Page
         if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return;
         if(App.Session.ClearHistory())
         {
+            inputState.ClearRecall();
             ApplyHistoryQuery();ShowNotice("本机聊天历史已清空。",InfoBarSeverity.Success);
         }
         else RefreshPersistenceWarning();
@@ -559,6 +579,7 @@ public sealed partial class ChatPage : Page
                     if(value.Any(char.IsControl)||ChatInputState.ValidateMessage(value) is not null)
                     {ShowNotice("此消息的命令为空、含控制字符或超过 256 个字符，未填入，也未发送。");return;}
                     if(historyMode)ShowHistory(false);
+                    inputState.FinishRecall();
                     input.Text=value;input.SelectionStart=input.Text.Length;input.SelectionLength=0;input.Focus(FocusState.Programmatic);
                     ShowNotice("命令已填入输入框。请检查内容后自行发送，当前未发送任何消息。",InfoBarSeverity.Informational);
                     return;
