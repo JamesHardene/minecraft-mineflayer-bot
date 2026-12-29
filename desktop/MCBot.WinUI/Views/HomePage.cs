@@ -42,7 +42,6 @@ public sealed partial class HomePage : Page
     public HomePage()
     {
         InitializeComponent();
-        NavigationCacheMode=NavigationCacheMode.Required;
         var serverTitle=Ui.Text(App.Settings.ServerTitle,"TitleTextBlockStyle");
         var serverAddress=Ui.Text(App.Settings.ServerSubtitle,"BodyTextBlockStyle",true);
         var body=Ui.PageBody(serverTitle,serverAddress,ServerStats());

@@ -4,7 +4,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
 
 namespace MCBot.Views;
 
@@ -17,22 +16,18 @@ public sealed partial class ConfigurationPage : Page, ISettingsHost
     public SettingsPage Settings { get; }
     public ConfigurationPage()
     {
-        InitializeComponent(); NavigationCacheMode=NavigationCacheMode.Required;
+        InitializeComponent();
         Settings=new SettingsPage("配置","管理服务器、登录信息和机器人的运行行为。"); Content=Settings;
     }
-    protected override void OnNavigatedTo(NavigationEventArgs e)
-    {base.OnNavigatedTo(e); if(e.Parameter is string key) DispatcherQueue.TryEnqueue(()=>Settings.Reveal(key));}
 }
 public sealed partial class AiPage : Page, ISettingsHost
 {
     public SettingsPage Settings { get; }
     public AiPage()
     {
-        InitializeComponent(); NavigationCacheMode=NavigationCacheMode.Required;
+        InitializeComponent();
         Settings=new SettingsPage("AI","设置自动回复、对话记忆与 Minecraft Wiki 查询。"); Content=Settings;
     }
-    protected override void OnNavigatedTo(NavigationEventArgs e)
-    {base.OnNavigatedTo(e); if(e.Parameter is string key) DispatcherQueue.TryEnqueue(()=>Settings.Reveal(key));}
 }
 
 public sealed class SettingsPage : UserControl

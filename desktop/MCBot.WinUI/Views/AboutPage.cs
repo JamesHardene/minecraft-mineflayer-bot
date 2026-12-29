@@ -10,7 +10,6 @@ public sealed partial class AboutPage : Page
     public AboutPage()
     {
         InitializeComponent();
-        NavigationCacheMode=NavigationCacheMode.Required;
         var body=Ui.PageBody("关于","MCBot 的项目、版本与应用信息。");
         var identity=new StackPanel{Orientation=Orientation.Horizontal,Spacing=20};
         var logo=Ui.Card(new FluentServerIcon(40),new Thickness(0)); logo.Width=88;logo.Height=88;identity.Children.Add(logo);

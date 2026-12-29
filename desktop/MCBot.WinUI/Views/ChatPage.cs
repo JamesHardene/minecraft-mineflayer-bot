@@ -133,7 +133,6 @@ public sealed partial class ChatPage : Page
     public ChatPage()
     {
         InitializeComponent();
-        NavigationCacheMode=NavigationCacheMode.Required;
         var root=new Grid{RowSpacing=12,MaxWidth=1120};
         root.RowDefinitions.Add(new(){Height=GridLength.Auto});
         root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});

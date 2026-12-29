@@ -6,7 +6,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
-using Microsoft.UI.Xaml.Navigation;
 using Windows.Graphics;
 using Windows.UI.ViewManagement;
 using System.Runtime.InteropServices;
@@ -15,11 +14,12 @@ namespace MCBot;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly Dictionary<string,Type> pages = new()
+    private readonly Dictionary<string,Type> pageTypes = new()
     {
         ["主页"]=typeof(HomePage), ["配置"]=typeof(ConfigurationPage),
         ["AI"]=typeof(AiPage), ["对话"]=typeof(ChatPage), ["关于"]=typeof(AboutPage)
     };
+    private readonly Dictionary<string,Page> pageInstances = new();
     private bool selecting;
     private readonly UISettings uiSettings = new();
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? settingsNoticeTimer;
@@ -214,29 +214,38 @@ public sealed partial class MainWindow : Window
         try {await new FirstRunSetupDialog(Root.XamlRoot,reopening).ShowAsync();}
         finally {setupShowing=false;}
     }
-    private NavigationTransitionInfo Transition() => uiSettings.AnimationsEnabled ? new EntranceNavigationTransitionInfo() : new SuppressNavigationTransitionInfo();
     public void NavigateTo(string name,string? target=null)
     {
-        if(!pages.TryGetValue(name,out var type)) return;
+        if(!pageTypes.TryGetValue(name,out _)) return;
         SearchTarget=target;
-        if(ContentFrame.CurrentSourcePageType==type)
+        if(!pageInstances.TryGetValue(name,out var page))
         {
-            if(target!=null && ContentFrame.Content is ISettingsHost host) host.Settings.Reveal(target);
-            return;
+            page=CreatePage(name);
+            pageInstances[name]=page;
         }
-        ContentFrame.Navigate(type,target,Transition());
+        // There is intentionally no Frame.Navigate here. This app has a flat
+        // primary navigation model, so retaining a navigation stack only keeps
+        // old page entries and their event graphs alive without adding value.
+        if(!ReferenceEquals(ContentFrame.Content,page)) ContentFrame.Content=page;
+        if(target!=null && page is ISettingsHost host) host.Settings.Reveal(target);
+        CurrentPage=name;
+        selecting=true;
+        Nav.SelectedItem=Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>().FirstOrDefault(i=>(string)i.Tag==CurrentPage);
+        selecting=false;
         if(Nav.DisplayMode!=NavigationViewDisplayMode.Expanded) Nav.IsPaneOpen=false;
     }
+    private Page CreatePage(string name) => name switch
+    {
+        "主页" => new HomePage(),
+        "配置" => new ConfigurationPage(),
+        "AI" => new AiPage(),
+        "对话" => new ChatPage(),
+        "关于" => new AboutPage(),
+        _ => throw new ArgumentOutOfRangeException(nameof(name))
+    };
     private void NavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if(!selecting && args.SelectedItem is NavigationViewItem item && item.Tag is string name) NavigateTo(name);
-    }
-    private void FrameNavigated(object sender, NavigationEventArgs e)
-    {
-        CurrentPage=pages.First(p=>p.Value==e.SourcePageType).Key;
-        selecting=true;
-        Nav.SelectedItem=Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>().First(i=>(string)i.Tag==CurrentPage);
-        selecting=false;
     }
     private void PaneToggleRequested(TitleBar sender,object args) => Nav.IsPaneOpen=!Nav.IsPaneOpen;
     private void SearchTextChanged(AutoSuggestBox sender,AutoSuggestBoxTextChangedEventArgs args)

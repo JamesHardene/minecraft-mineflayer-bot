@@ -27,7 +27,7 @@
             <NavigationView.FooterMenuItems>
                 <NavigationViewItem Content="关于" Tag="关于" Icon="Help" AutomationProperties.AutomationId="nav-about" />
             </NavigationView.FooterMenuItems>
-            <Frame x:Name="ContentFrame" Navigated="FrameNavigated" />
+            <ContentControl x:Name="ContentFrame" />
         </NavigationView>
         <InfoBar x:Name="SettingsNotice" Grid.RowSpan="2" IsOpen="False" IsClosable="True"
                  HorizontalAlignment="Right" VerticalAlignment="Bottom" MaxWidth="480"
