@@ -48,18 +48,18 @@ public sealed partial class ChatPage : Page
     private readonly Button newMessages=new(){Content="查看新消息",Visibility=Visibility.Collapsed,HorizontalAlignment=HorizontalAlignment.Center};
     private readonly CalendarDatePicker fromDate=new(){PlaceholderText="不限开始日期",HorizontalAlignment=HorizontalAlignment.Stretch};
     private readonly CalendarDatePicker untilDate=new(){PlaceholderText="不限结束日期",HorizontalAlignment=HorizontalAlignment.Stretch};
-    private readonly TimePicker fromTime=new(){ClockIdentifier="24HourClock",Time=TimeSpan.Zero,MinuteIncrement=1};
-    private readonly TimePicker untilTime=new(){ClockIdentifier="24HourClock",Time=new TimeSpan(23,59,0),MinuteIncrement=1};
+    private readonly Button fromTime=new(){Content="00:00"};
+    private readonly Button untilTime=new(){Content="23:59"};
+    private readonly ListView results=new(){SelectionMode=ListViewSelectionMode.None,IsItemClickEnabled=true};
+    private readonly DispatcherTimer searchDelay=new(){Interval=TimeSpan.FromMilliseconds(200)};
     private readonly TextBox keyword=new(){PlaceholderText="搜索消息正文",MaxLength=256};
     private readonly TextBlock resultStatus=Ui.Text("","CaptionTextBlockStyle",true);
     private readonly TextBlock emptyState=Ui.Text("没有符合条件的历史记录。","BodyTextBlockStyle",true);
     private readonly InfoBar notice=new(){IsOpen=false,IsClosable=true,Severity=InfoBarSeverity.Warning};
-    private readonly Grid filterFields=new(){ColumnSpacing=16,RowSpacing=12};
     private readonly StackPanel composer;
     private readonly Grid historyPanel;
     private readonly ScrollViewer historyScroll;
-    private readonly SplitView historySplit=(SplitView)XamlReader.Load("<SplitView xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' PanePlacement='Right' CompactPaneLength='0' PaneBackground='{ThemeResource SolidBackgroundFillColorBaseBrush}'/>");
-    private readonly FrameworkElement[] filterBlocks;
+    private readonly SplitView historySplit=(SplitView)XamlReader.Load("<SplitView xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' PanePlacement='Right' CompactPaneLength='0' PaneBackground='Transparent' DisplayMode='Overlay'/>");
     private readonly string historyHelp;
     private ScrollViewer? listScroll;
     private bool atBottom=true;
@@ -87,8 +87,8 @@ public sealed partial class ChatPage : Page
     internal void ClearInputForVerification(){input.Text="";notice.IsOpen=false;}
     internal void SetHistoryFiltersForVerification(DateTime? first,TimeSpan firstTime,DateTime? last,TimeSpan lastTime,string? word)
     {
-        fromDate.Date=first is {} firstDay?new DateTimeOffset(firstDay):null;fromTime.Time=firstTime;
-        untilDate.Date=last is {} lastDay?new DateTimeOffset(lastDay):null;untilTime.Time=lastTime;
+        fromDate.Date=first is {} firstDay?new DateTimeOffset(firstDay):null;fromTime.Content=firstTime.ToString(@"hh\:mm");
+        untilDate.Date=last is {} lastDay?new DateTimeOffset(lastDay):null;untilTime.Content=lastTime.ToString(@"hh\:mm");
         keyword.Text=word??"";ApplyHistoryQuery();
     }
     // Keep the previous verification call shape while removing the sender
@@ -101,7 +101,7 @@ public sealed partial class ChatPage : Page
         paneOpen=historySplit.IsPaneOpen,isOpen=historySplit.IsPaneOpen,paneMode=historySplit.DisplayMode.ToString(),panePlacement=historySplit.PanePlacement.ToString(),
         splitWidth=historySplit.ActualWidth,paneWidth=historySplit.OpenPaneLength,messageWidth=messages.ActualWidth,
         messageHeight=messages.ActualHeight,filtersHeight=historyScroll.ActualHeight,filtersScrollable=historyScroll.ScrollableHeight,
-        filtersWidth=filterFields.ActualWidth,filtersColumns=1,
+        resultsHeight=results.ActualHeight,filtersWidth=historyScroll.ActualWidth,filtersColumns=1,
         fromTimeWidth=fromTime.ActualWidth,untilTimeWidth=untilTime.ActualWidth,filtersViewportWidth=historyScroll.ViewportWidth,
         inputAcceptsReturn=input.AcceptsReturn,inputComposing=inputState.IsComposing,
         canSendEnter=inputState.CanSendEnter(false,false),notice=notice.IsOpen?notice.Message:null,
@@ -145,8 +145,7 @@ public sealed partial class ChatPage : Page
         var headerActions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,VerticalAlignment=VerticalAlignment.Center};
         returnLive.Visibility=Visibility.Collapsed;headerActions.Children.Add(returnLive);headerActions.Children.Add(historyButton);
         Grid.SetColumn(headerActions,1);titleRow.Children.Add(headerActions);
-        resultStatus.Visibility=Visibility.Collapsed;
-        header.Children.Add(titleRow);header.Children.Add(sessionStatus);header.Children.Add(resultStatus);header.Children.Add(notice);root.Children.Add(header);
+        header.Children.Add(titleRow);header.Children.Add(sessionStatus);header.Children.Add(notice);root.Children.Add(header);
         var chatBody=new Grid{RowSpacing=10};chatBody.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});chatBody.RowDefinitions.Add(new(){Height=GridLength.Auto});
         historySplit.Content=chatBody;Grid.SetRow(historySplit,1);root.Children.Add(historySplit);
 
@@ -163,8 +162,6 @@ public sealed partial class ChatPage : Page
         messages.ContainerContentChanging+=RenderLogContainer;
         var conversation=Ui.Card(messages,new Thickness(0));conversation.Background=new SolidColorBrush(Windows.UI.Color.FromArgb(255,12,12,12));conversation.RequestedTheme=ElementTheme.Dark;chatBody.Children.Add(conversation);
         emptyState.Visibility=Visibility.Collapsed;emptyState.HorizontalAlignment=HorizontalAlignment.Center;emptyState.VerticalAlignment=VerticalAlignment.Center;emptyState.Margin=new Thickness(24);
-        emptyState.Foreground=new SolidColorBrush(Windows.UI.Color.FromArgb(255,204,204,204));
-        chatBody.Children.Add(emptyState);
         newMessages.VerticalAlignment=VerticalAlignment.Bottom;newMessages.Margin=new Thickness(0,0,0,10);chatBody.Children.Add(newMessages);
         newMessages.Click+=(_,_)=>ScrollToBottom();
         hint=Ui.Card(hintText,new Thickness(10,6,10,6));
@@ -177,48 +174,81 @@ public sealed partial class ChatPage : Page
         hintLayer.SizeChanged+=(_,_)=>HideHint();
         Unloaded+=(_,_)=>HideHint();
 
-        filterBlocks=[DateField("开始时间",fromDate,fromTime),DateField("结束时间",untilDate,untilTime),Field("内容关键字",keyword)];
-        filterFields.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        for(var i=0;i<filterBlocks.Length;i++)filterFields.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        for(var i=0;i<filterBlocks.Length;i++){Grid.SetRow(filterBlocks[i],i);filterFields.Children.Add(filterBlocks[i]);}
-        var filterBody=Ui.Column(12);filterBody.Children.Add(filterFields);
-        var storage=App.Session.History.FilePath==null?"当前记录仅保留在本次会话中。":"聊天正文以明文保存在本机。";
-        historyHelp=$"按本地时区 {TimeZoneInfo.Local.DisplayName} 筛选，包含所选结束分钟。日期留空时不限制该侧范围。\n仅包含此设备保存的对话记录，最多保留 {App.Session.History.MaximumMessages:N0} 条。{storage}已知登录命令和可识别凭据不会归档，请勿在聊天中发送敏感信息。";
-        var actions=new Grid{ColumnSpacing=8};
-        actions.ColumnDefinitions.Add(new(){Width=GridLength.Auto});actions.ColumnDefinitions.Add(new(){Width=GridLength.Auto});actions.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        var find=Ui.Button("查询","\uE721",true);find.MinWidth=0;actions.Children.Add(find);
-        var reset=Ui.Button("重置");reset.MinWidth=0;Grid.SetColumn(reset,1);actions.Children.Add(reset);
-        var clear=new Button{Content="清空历史",HorizontalAlignment=HorizontalAlignment.Right};Grid.SetColumn(clear,2);actions.Children.Add(clear);
-        historyPanel=new Grid{RowSpacing=12,Padding=new Thickness(16)};
-        historyPanel.RowDefinitions.Add(new(){Height=GridLength.Auto});historyPanel.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});historyPanel.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        var paneHeading=new Grid{ColumnSpacing=8};paneHeading.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});paneHeading.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        var paneTitle=Ui.Text("筛选历史","SubtitleTextBlockStyle");paneTitle.VerticalAlignment=VerticalAlignment.Center;ToolTipService.SetToolTip(paneTitle,historyHelp);paneHeading.Children.Add(paneTitle);
-        var closePane=new Button{Content=Ui.Icon("\uE8BB",12),VerticalAlignment=VerticalAlignment.Center};AutomationProperties.SetName(closePane,"关闭历史筛选");ToolTipService.SetToolTip(closePane,"关闭筛选侧栏");Grid.SetColumn(closePane,1);paneHeading.Children.Add(closePane);historyPanel.Children.Add(paneHeading);
-        historyScroll=new ScrollViewer
-        {
-            Content=filterBody,HorizontalScrollMode=ScrollMode.Disabled,
-            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
-            HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Top
-        };
-        Grid.SetRow(historyScroll,1);historyPanel.Children.Add(historyScroll);Grid.SetRow(actions,2);historyPanel.Children.Add(actions);
-        historySplit.Pane=historyPanel;
-        FrameworkElement[] paneWidthReferences=[fromDate,untilDate,fromTime,untilTime,actions];
+        historyHelp="按本地时间搜索，包含截止分钟。日期留空表示不限。点击结果定位原文，复制按钮只复制消息内容。";
+        historyPanel=new Grid{RowSpacing=8,Padding=new Thickness(14,14,14,10)};
+        foreach(var height in new[]{GridLength.Auto,GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star)})
+            historyPanel.RowDefinitions.Add(new(){Height=height});
+        var top=new Grid{ColumnSpacing=6};
+        top.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        top.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        top.Children.Add(keyword);
+        var closePane=SmallAction("\uE8BB","关闭查找");
+        Grid.SetColumn(closePane,1);top.Children.Add(closePane);historyPanel.Children.Add(top);
+
+        var fields=Ui.Column(6);
+        fields.Children.Add(DateField("开始",fromDate,fromTime));
+        fields.Children.Add(DateField("截止",untilDate,untilTime));
+        historyScroll=new ScrollViewer{Content=fields,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+            HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+        Grid.SetRow(historyScroll,1);historyPanel.Children.Add(historyScroll);
+        var bar=new Grid{ColumnSpacing=4};
+        bar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        resultStatus.VerticalAlignment=VerticalAlignment.Center;
+        bar.Children.Add(resultStatus);
+        var reset=SmallAction("\uE777","重置搜索条件");Grid.SetColumn(reset,1);bar.Children.Add(reset);
+        var clear=SmallAction("\uE74D","清空历史");Grid.SetColumn(clear,2);bar.Children.Add(clear);
+        Grid.SetRow(bar,2);historyPanel.Children.Add(bar);
+        results.ItemTemplate=(DataTemplate)XamlReader.Load("""
+            <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+              <Grid ColumnSpacing="8" Padding="0,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel Spacing="1" VerticalAlignment="Center">
+                  <TextBlock Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                  <TextBlock TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <Button Grid.Column="1" Style="{ThemeResource SubtleButtonStyle}" AutomationProperties.Name="复制消息" ToolTipService.ToolTip="复制消息" Padding="8">
+                  <FontIcon Glyph="&#xE8C8;" FontSize="14"/>
+                </Button>
+              </Grid>
+            </DataTemplate>
+            """);
+        results.ItemContainerStyle=(Style)XamlReader.Load("""
+            <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="ListViewItem">
+                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="Padding" Value="6,0"/>
+                <Setter Property="MinHeight" Value="0"/>
+            </Style>
+            """);
+        results.ContainerContentChanging+=RenderResult;
+        results.ItemClick+=(_,e)=>{if(e.ClickedItem is ChatHistoryEntry entry)JumpTo(entry);};
+        AutomationProperties.SetName(results,"历史搜索结果，选择后定位到对话");
+        Grid.SetRow(results,3);historyPanel.Children.Add(results);
+        Grid.SetRow(emptyState,3);historyPanel.Children.Add(emptyState);
+        var surface=(Border)XamlReader.Load("""
+            <Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="{ThemeResource OverlayCornerRadius}"/>
+            """);
+        surface.Child=historyPanel;
+        surface.Margin=new Thickness(0,2,10,2);
+        historySplit.Pane=surface;
+        historySplit.DisplayMode=SplitViewDisplayMode.Overlay;
         void ArrangePane()
         {
-            foreach(var control in paneWidthReferences)control.Measure(new Windows.Foundation.Size(double.PositiveInfinity,double.PositiveInfinity));
-            var naturalWidth=paneWidthReferences.Max(control=>control.DesiredSize.Width)+historyPanel.Padding.Left+historyPanel.Padding.Right;
-            historySplit.OpenPaneLength=Math.Min(naturalWidth,Math.Max(0,historySplit.ActualWidth*.9));
-            // The chat column needs room for readable message text as well as
-            // the side pane. Two copies of the form's minimum width are too
-            // narrow for the conversation, especially at larger text sizes.
-            var minimumChatWidth=input.FontSize*32+messages.Padding.Left+messages.Padding.Right;
-            historySplit.DisplayMode=historySplit.ActualWidth>=naturalWidth+minimumChatWidth?SplitViewDisplayMode.Inline:SplitViewDisplayMode.Overlay;
+            historySplit.OpenPaneLength=Math.Min(historySplit.ActualWidth,Math.Max(344,Math.Min(448,historySplit.ActualWidth*.42)));
+            historyScroll.MaxHeight=Math.Max(48,historySplit.ActualHeight*.34);
         }
         historySplit.SizeChanged+=(_,_)=>ArrangePane();Loaded+=(_,_)=>ArrangePane();
-        closePane.Click+=(_,_)=>{historySplit.IsPaneOpen=false;historyButton.Focus(FocusState.Programmatic);};
-        find.Click+=(_,_)=>ApplyHistoryQuery();reset.Click+=(_,_)=>ResetFilters();clear.Click+=async(_,_)=>await ClearHistoryAsync();
-        historyButton.Click+=(_,_)=>{if(historyMode)historySplit.IsPaneOpen=true;else ShowHistory(true);};
+        historySplit.PaneOpened+=(_,_)=>keyword.Focus(FocusState.Programmatic);
+        historySplit.PaneClosed+=(_,_)=>{searchDelay.Stop();historyButton.Focus(FocusState.Programmatic);};
+        closePane.Click+=(_,_)=>historySplit.IsPaneOpen=false;
+        reset.Click+=(_,_)=>ResetFilters();clear.Click+=async(_,_)=>await ClearHistoryAsync();
+        historyButton.Click+=(_,_)=>ShowHistory(true);
         returnLive.Click+=(_,_)=>ShowHistory(false);
+        searchDelay.Tick+=(_,_)=>ApplyHistoryQuery();
+        keyword.TextChanged+=(_,_)=>ScheduleSearch();
+        fromDate.DateChanged+=(_,_)=>ScheduleSearch();
+        untilDate.DateChanged+=(_,_)=>ScheduleSearch();
         keyword.AddHandler(UIElement.KeyDownEvent,new KeyEventHandler((_,e)=>{if(e.Key==VirtualKey.Enter){e.Handled=true;ApplyHistoryQuery();}}),true);
 
         composer=Ui.Column(8);
@@ -265,7 +295,7 @@ public sealed partial class ChatPage : Page
         App.Session.Changed+=Refresh;App.Settings.Changed+=_=>Refresh();
         App.Session.History.Changed+=()=>
         {
-            if(historyMode){historyDirty=true;RefreshHistoryStatus();}
+            if(historySplit.IsPaneOpen){historyDirty=true;RefreshHistoryStatus();}
             RefreshPersistenceWarning();
         };
         var queue=DispatcherQueue;
@@ -293,19 +323,91 @@ public sealed partial class ChatPage : Page
         Refresh();
     }
 
-    private static StackPanel Field(string name,FrameworkElement control)
+    private static Button SmallAction(string glyph,string label)
     {
-        var panel=Ui.Column(6);panel.Children.Add(Ui.Text(name));panel.Children.Add(control);return panel;
+        var button=new Button{Content=Ui.Icon(glyph,15),Style=(Style)Application.Current.Resources["SubtleButtonStyle"],Padding=new Thickness(8)};
+        AutomationProperties.SetName(button,label);ToolTipService.SetToolTip(button,label);
+        return button;
     }
-    private static StackPanel DateField(string name,CalendarDatePicker date,TimePicker time)
+    private Grid DateField(string label,CalendarDatePicker date,Button time)
     {
-        // Native pickers retain their template widths. Stacking date and time
-        // lets the form reflow without shrinking either control's internal parts.
-        var controls=Ui.Column(6);controls.Children.Add(date);controls.Children.Add(time);return Field(name,controls);
+        var row=new Grid{ColumnSpacing=6};
+        foreach(var width in new[]{GridLength.Auto,new GridLength(1,GridUnitType.Star),GridLength.Auto})
+            row.ColumnDefinitions.Add(new(){Width=width});
+        var caption=Ui.Text(label,"BodyTextBlockStyle",true);caption.VerticalAlignment=VerticalAlignment.Center;
+        row.Children.Add(caption);date.MinWidth=0;Grid.SetColumn(date,1);row.Children.Add(date);
+        Grid.SetColumn(time,2);row.Children.Add(time);
+        var picker=new TimePickerFlyout{ClockIdentifier="24HourClock"};
+        time.Flyout=picker;
+        picker.Opening+=(_,_)=>picker.Time=ReadTime(time);
+        picker.TimePicked+=(_,e)=>{
+            time.Content=e.NewTime.ToString(@"hh\:mm",System.Globalization.CultureInfo.InvariantCulture);
+            date.Date??=DateTimeOffset.Now;
+            ScheduleSearch();
+        };
+        return row;
     }
+    private static TimeSpan ReadTime(Button time)=>TimeSpan.ParseExact((string)time.Content,@"hh\:mm",System.Globalization.CultureInfo.InvariantCulture);
+    private void ScheduleSearch()
+    {
+        if(!historySplit.IsPaneOpen)return;
+        searchDelay.Stop();searchDelay.Start();
+    }
+    private void RenderResult(ListViewBase sender,ContainerContentChangingEventArgs e)
+    {
+        if(e.InRecycleQueue||e.Item is not ChatHistoryEntry entry)return;
+        if(e.ItemContainer.ContentTemplateRoot is not Grid grid)
+        {
+            if(e.Phase==0)e.RegisterUpdateCallback(RenderResult);
+            return;
+        }
+        var content=(StackPanel)grid.Children[0];
+        ((TextBlock)content.Children[0]).Text=entry.Time.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss");
+        ((TextBlock)content.Children[1]).Text=entry.Text;
+        var copy=(Button)grid.Children[1];
+        copy.Tag=entry;
+        copy.Click-=CopyResult;copy.Click+=CopyResult;
+        AutomationProperties.SetName(e.ItemContainer,$"定位到 {entry.Timestamp} {entry.Text}");
+        e.Handled=true;
+    }
+    private void CopyResult(object sender,RoutedEventArgs args)
+    {
+        if(sender is not Button {Tag: ChatHistoryEntry entry})return;
+        try
+        {
+            var data=new DataPackage{RequestedOperation=DataPackageOperation.Copy};
+            data.SetText(entry.Text);Clipboard.SetContent(data);Clipboard.Flush();
+            resultStatus.Text="已复制消息";
+        }
+        catch(Exception){resultStatus.Text="复制失败，请重试";}
+    }
+    private Guid? jumpId;
+    private void JumpTo(ChatHistoryEntry entry)
+    {
+        var records=App.Session.History.Records;
+        var target=records.FirstOrDefault(item=>item.Id==entry.Id);
+        if(target==null){ApplyHistoryQuery();resultStatus.Text="记录已过期";return;}
+        HideHint();
+        historyMode=true;
+        historySplit.IsPaneOpen=false;
+        jumpId=entry.Id;
+        messages.ItemsSource=records;
+        composer.Visibility=Visibility.Collapsed;
+        returnLive.Visibility=Visibility.Visible;
+        newMessages.Visibility=Visibility.Collapsed;
+        sessionStatus.Text=entry.Time.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss")+" · 历史对话";
+        Refresh();
+        DispatcherQueue.TryEnqueue(()=>{
+            if(!historyMode||jumpId!=entry.Id)return;
+            messages.UpdateLayout();
+            messages.ScrollIntoView(target,ScrollIntoViewAlignment.Leading);
+        });
+    }
+    internal void JumpForVerification()=>JumpTo(historyResults.Single());
+    internal bool LocatedForVerification=>historyMode&&jumpId!=null&&messages.Items.OfType<ChatHistoryEntry>().Any(item=>item.Id==jumpId);
     private void Refresh()
     {
-        sessionStatus.Text=App.Session.Status;
+        if(!historyMode)sessionStatus.Text=App.Session.Status;
         input.IsEnabled=!historyMode&&App.Session.CanSend;
         send.IsEnabled=input.IsEnabled&&!sending&&ChatInputState.ValidateMessage(input.Text)==null;
     }
@@ -367,40 +469,50 @@ public sealed partial class ChatPage : Page
     }
     private void ShowHistory(bool value)
     {
-        historyMode=value;historySplit.IsPaneOpen=value;composer.Visibility=value?Visibility.Collapsed:Visibility.Visible;
-        resultStatus.Visibility=value?Visibility.Visible:Visibility.Collapsed;sessionStatus.Visibility=value?Visibility.Collapsed:Visibility.Visible;returnLive.Visibility=value?Visibility.Visible:Visibility.Collapsed;
-        historyButton.Content=value?"筛选历史":"查找历史";AutomationProperties.SetName(historyButton,value?"展开历史筛选侧栏":"查找历史");
-        newMessages.Visibility=Visibility.Collapsed;
-        if(value)ApplyHistoryQuery();
-        else
+        HideHint();
+        historySplit.IsPaneOpen=value;
+        if(value)
         {
-            emptyState.Visibility=Visibility.Collapsed;messages.ItemsSource=App.Session.Messages;
-            DispatcherQueue.TryEnqueue(ScrollToBottom);
+            ApplyHistoryQuery();
+            return;
         }
+        if(!historyMode)return;
+        historyMode=false;jumpId=null;
+        composer.Visibility=Visibility.Visible;returnLive.Visibility=Visibility.Collapsed;
+        messages.ItemsSource=App.Session.Messages;
         inputState.Reset();Refresh();RefreshPersistenceWarning();
+        DispatcherQueue.TryEnqueue(ScrollToBottom);
     }
     private void ApplyHistoryQuery()
     {
-        if(!historyMode)return;
+        searchDelay.Stop();
+        if(!historySplit.IsPaneOpen)return;
         try
         {
-            var query=ChatHistoryQuery.ForLocalMinutes(fromDate.Date?.Date,fromTime.Time,untilDate.Date?.Date,untilTime.Time,keyword.Text);
-            historyResults=query.Apply(App.Session.History.Records);historyDirty=false;
-            messages.ItemsSource=historyResults;
+            var query=ChatHistoryQuery.ForLocalMinutes(fromDate.Date?.Date,ReadTime(fromTime),
+                untilDate.Date?.Date,ReadTime(untilTime),keyword.Text);
+            historyResults=query.Apply(App.Session.History.Records).Reverse().ToArray();
+            historyDirty=false;
+            results.ItemsSource=historyResults;
             emptyState.Visibility=historyResults.Count==0?Visibility.Visible:Visibility.Collapsed;
-            if(notice.IsOpen&&App.Session.History.PersistenceWarning==null)notice.IsOpen=false;
-            RefreshHistoryStatus();RefreshPersistenceWarning();
+            if(historyResults.Count>0)results.ScrollIntoView(historyResults[0],ScrollIntoViewAlignment.Leading);
+            RefreshHistoryStatus();
         }
-        catch(ArgumentException error){ShowNotice(error.Message,InfoBarSeverity.Error);}
+        catch(ArgumentException error)
+        {
+            results.ItemsSource=historyResults=Array.Empty<ChatHistoryEntry>();
+            emptyState.Visibility=Visibility.Collapsed;
+            resultStatus.Text=error.Message;
+        }
     }
     private void ResetFilters()
     {
-        fromDate.Date=null;untilDate.Date=null;fromTime.Time=TimeSpan.Zero;untilTime.Time=new TimeSpan(23,59,0);keyword.Text="";
+        fromDate.Date=null;untilDate.Date=null;fromTime.Content="00:00";untilTime.Content="23:59";keyword.Text="";
         ApplyHistoryQuery();
     }
     private void RefreshHistoryStatus()
     {
-        resultStatus.Text=$"找到 {historyResults.Count:N0} 条记录，共保留 {App.Session.History.Count:N0} 条。{(historyDirty?"有新记录，请点击查询更新。":"")}";
+        resultStatus.Text=$"{historyResults.Count:N0} 条结果{(historyDirty?" · 重新搜索可刷新":"")}";
         ToolTipService.SetToolTip(resultStatus,historyHelp+(App.Session.History.FilePath is {} path?"\n"+path:""));
     }
     private async Task ClearHistoryAsync()
@@ -414,7 +526,7 @@ public sealed partial class ChatPage : Page
         if(App.Session.ClearHistory())
         {
             inputState.ClearRecall();
-            ApplyHistoryQuery();ShowNotice("本机聊天历史已清空。",InfoBarSeverity.Success);
+            ShowHistory(false);ShowNotice("本机聊天历史已清空。",InfoBarSeverity.Success);
         }
         else RefreshPersistenceWarning();
     }
@@ -534,6 +646,7 @@ public sealed partial class ChatPage : Page
             block.Unloaded+=(_,_)=>HideHint(block);
         }
         HideHint(block);state.Item=item;state.HoverSpans.Clear();block.Blocks.Clear();
+        block.TextHighlighters.Clear();
         var paragraph=new Paragraph{Margin=new Thickness(0)};
         var prefix=time.ToLocalTime().ToString("[HH:mm:ss] ",System.Globalization.CultureInfo.InvariantCulture);
         paragraph.Inlines.Add(new Run{Text=prefix,Foreground=ConsoleBrush("gray")});
@@ -563,6 +676,12 @@ public sealed partial class ChatPage : Page
         }
         else paragraph.Inlines.Add(new Run{Text=rawText,Foreground=ConsoleBrush(null)});
         block.Blocks.Add(paragraph);
+        if(item is ChatHistoryEntry hit&&hit.Id==jumpId)
+        {
+            var mark=new TextHighlighter{Background=ConsoleBrush("#34536A"),Foreground=ConsoleBrush("white")};
+            mark.Ranges.Add(new Microsoft.UI.Xaml.Documents.TextRange{StartIndex=0,Length=prefix.Length+rawText.Length});
+            block.TextHighlighters.Add(mark);
+        }
         AutomationProperties.SetName(block,prefix+rawText+(rich?.IsTruncated==true?"（富文本内容已截断）":""));
         AutomationProperties.SetHelpText(block,string.Join("\n",state.HoverSpans.Select(span=>span.Text).Distinct()));
     }

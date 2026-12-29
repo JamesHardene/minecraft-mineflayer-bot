@@ -33,6 +33,6 @@ cargo test --locked
 - [Rust 后端](../src) 与 Linux 共用。构建脚本先检查桌面协议标识，再将后端打包为 `backend/mcbot-core.exe`。
 - [MCBot.CoreTests](MCBot.CoreTests) 通过 `-Test` 运行，使用独立配置和本机回环服务。
 
-[自动构建](../.github/workflows/windows.yml) 在推送到 main、向 main 提交拉取请求、推送 v 开头的标签或手动触发时运行。Windows 构建产物在 Actions 的 `MCBot-Windows-x64` 中下载。工作流同时运行 Linux 后端回归测试，不会修改 Release 附件。
+[自动构建](../.github/workflows/windows.yml) 在推送到 main、向 main 提交拉取请求或手动触发时运行。Windows 构建产物在 Actions 的 `MCBot-Windows-x64` 中下载。推送 v 开头的标签时，[发布流程](../.github/workflows/release.yml) 复用同一构建，等待 Windows 和 Debian 都通过后一起发布。
 
 Windows 源码在 v2.0.3 发布后合入。查看这一版的桌面实现请使用 main 分支的首次 Windows 集成提交，原 v2.0.3 标签仅包含当时的 Linux 源码。

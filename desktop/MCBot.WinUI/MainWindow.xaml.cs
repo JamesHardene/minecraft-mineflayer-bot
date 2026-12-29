@@ -79,7 +79,7 @@ public sealed partial class MainWindow : Window
         SettingsNotice.Title="无法加载机器人配置";
         SettingsNotice.Message=reason;
         SettingsNotice.IsClosable=false;
-        SettingsNotice.IsOpen=true;
+        OpenNotice();
     }
     public void SetTheme(ElementTheme theme) => Root.RequestedTheme=theme;
     public void ShowSettingsNotice(bool succeeded,string message,string? settingName=null)
@@ -89,9 +89,33 @@ public sealed partial class MainWindow : Window
         SettingsNotice.Message=message;
         ShowTimedNotice();
     }
+    private Storyboard? noticeEntrance;
+    private void OpenNotice()
+    {
+        settingsNoticeTimer?.Stop();
+        noticeEntrance?.Stop();
+        SettingsNotice.IsOpen=true;
+        if(!uiSettings.AnimationsEnabled)return;
+        SettingsNotice.UpdateLayout();
+        var slide=new TranslateTransform();
+        SettingsNotice.RenderTransform=slide;
+        noticeEntrance=new Storyboard();
+        var animation=new DoubleAnimation
+        {
+            From=SettingsNotice.ActualWidth+SettingsNotice.Margin.Right,To=0,
+            Duration=new Duration(TimeSpan.FromMilliseconds(250)),
+            EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut},
+            FillBehavior=FillBehavior.Stop
+        };
+        Storyboard.SetTarget(animation,slide);
+        Storyboard.SetTargetProperty(animation,"X");
+        noticeEntrance.Children.Add(animation);
+        noticeEntrance.Begin();
+    }
     private void ShowTimedNotice()
     {
-        SettingsNotice.IsOpen=true;
+        SettingsNotice.IsClosable=true;
+        OpenNotice();
         if(settingsNoticeTimer==null)
         {
             settingsNoticeTimer=Root.DispatcherQueue.CreateTimer();

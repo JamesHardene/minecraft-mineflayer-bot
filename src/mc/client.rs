@@ -346,6 +346,7 @@ async fn run_session_at(
     let mut bot_uuid = my_offline_uuid;
     let mut bot_username = opts.username.clone();
     let mut world_name: Option<String> = None;
+    let mut life = RespawnState::default();
     let mut spawned = false;
     let mut player_loaded_sent = false;
     let mut _server_held_slot: i32 = 0;
@@ -592,6 +593,8 @@ async fn run_session_at(
                             write_raw_packet(&mut stream, &resp.into_bytes(), compression).await?;
                             debug_ring.record("C->S", state, "pong", format!("id={}", id), &event_tx);
                         } else if pkt_id == s2c.login {
+                            life = RespawnState::default();
+                            life.entity = PacketReader::new(&body).read_i32().ok();
                             let max_players = parse_play_login(&body).ok().and_then(|(world, limit)| {
                                 world_name = Some(world);
                                 limit
@@ -607,6 +610,7 @@ async fn run_session_at(
                                 max_players,
                             }).await;
                         } else if pkt_id == s2c.respawn {
+                            life.requested = false;
                             player_loaded_sent = false;
                             if let Ok(w) = parse_spawn_info_world(&body) {
                                 world_name = Some(w.clone());
@@ -732,15 +736,11 @@ async fn run_session_at(
                                     write_raw_packet(&mut stream, &resp.into_bytes(), compression).await?;
                                 }
                             }
-                        } else if pkt_id == s2c.update_health {
-                            let mut r = PacketReader::new(&body);
-                            if let Ok(health) = r.read_f32() {
-                                if health <= 0.0 {
-                                    debug_ring.record("S->C", state, "update_health", format!("health={} -> respawn", health), &event_tx);
-                                    let mut resp = PacketWriter::with_id(c2s.client_command);
-                                    resp.write_varint(0); // perform_respawn
-                                    write_raw_packet(&mut stream, &resp.into_bytes(), compression).await?;
-                                }
+                        } else if pkt_id == s2c.update_health || pkt_id == s2c.combat_kill {
+                            if let Some(packet) = life.request(&spec, pkt_id, &body) {
+                                write_raw_packet(&mut stream, &packet, compression).await?;
+                                let signal = if pkt_id == s2c.combat_kill { "combat_kill" } else { "update_health" };
+                                debug_ring.record("C->S", state, "perform_respawn", signal, &event_tx);
                             }
                         } else if pkt_id == s2c.kick_disconnect {
                             let mut r = PacketReader::new(&body);
@@ -856,6 +856,35 @@ fn parse_json_or_raw_reason(raw: &str) -> String {
         }
     }
     strip_mc_formatting(trimmed).to_string()
+}
+
+// The server may announce the same death twice, in either order. Never
+// interpret player chat, death broadcasts or dimension changes as a death.
+#[derive(Default)]
+struct RespawnState {
+    entity: Option<i32>,
+    requested: bool,
+}
+
+impl RespawnState {
+    fn request(&mut self, spec: &ProtocolSpec, id: i32, body: &[u8]) -> Option<Vec<u8>> {
+        let mut reader = PacketReader::new(body);
+        if id == spec.play_s2c.update_health {
+            let health = reader.read_f32().ok()?;
+            if !health.is_finite() { return None; }
+            if health > 0.0 {
+                self.requested = false;
+                return None;
+            }
+        } else if id != spec.play_s2c.combat_kill || reader.read_varint().ok()? != self.entity? {
+            return None;
+        }
+        if self.requested { return None; }
+        self.requested = true;
+        let mut packet = PacketWriter::with_id(spec.play_c2s.client_command);
+        packet.write_varint(0);
+        Some(packet.into_bytes())
+    }
 }
 
 fn parse_play_login(body: &[u8]) -> Result<(String, Option<u32>)> {
@@ -1113,6 +1142,29 @@ fn parse_player_info(body: &[u8], players: &mut HashMap<Uuid, PlayerEntry>) -> R
 #[cfg(test)]
 mod srv_tests {
     use super::*;
+
+    #[test]
+    fn respawn_on_first_local_death_signal_only() {
+        for (version, kill, health, command) in [
+            (770, 0x3d, 0x61, 0x0a), (771, 0x3d, 0x61, 0x0b),
+            (772, 0x3d, 0x61, 0x0b), (773, 0x42, 0x66, 0x0b),
+            (774, 0x42, 0x66, 0x0b), (775, 0x44, 0x68, 0x0c),
+        ] {
+            let spec = protocol_spec(version).unwrap();
+            let mut life = RespawnState::default();
+            let mine = [0xac, 0x02, 8, 0, 0]; // entity 300, empty text component
+            assert_eq!(life.request(&spec, kill, &mine), None);
+            life.entity = Some(300);
+            assert_eq!(life.request(&spec, kill, &[1]), None);
+            assert_eq!(life.request(&spec, kill, &[0x80]), None);
+            assert_eq!(life.request(&spec, health, &f32::NAN.to_be_bytes()), None);
+            assert_eq!(life.request(&spec, kill, &mine), Some(vec![command, 0]));
+            assert_eq!(life.request(&spec, health, &[0; 4]), None);
+            assert_eq!(life.request(&spec, health, &20f32.to_be_bytes()), None);
+            assert_eq!(life.request(&spec, health, &[0; 4]), Some(vec![command, 0]));
+            assert_eq!(life.request(&spec, kill, &mine), None);
+        }
+    }
 
     #[test]
     fn login_reports_player_limit_and_world() -> Result<()> {

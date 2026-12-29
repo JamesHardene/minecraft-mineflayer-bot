@@ -57,7 +57,7 @@ sudo ./install-minecraft-bot-bootstrap.sh
 
 ```bash
 # 固定安装指定 Release
-sudo MCBOT_RELEASE_TAG=v2.0.3 ./install-minecraft-bot-bootstrap.sh
+sudo MCBOT_RELEASE_TAG=v2.0.4 ./install-minecraft-bot-bootstrap.sh
 
 # 非交互环境变量安装（密码建议交互输入，自动化时请使用短生命周期环境变量）
 sudo env \
@@ -243,4 +243,8 @@ sudo /usr/local/sbin/mcbot-uninstall
 - 修复插件服的聊天内容被显示为 `%s (...)` 的问题，支持 `%s`、`%1$s`、`%2$s` 和 `%%` 替换。
 - `translate` 带有 `fallback` 模板时，使用 `with` 参数完成模板替换。兼容嵌套组件、中文内容和附加文本，保留原版翻译键与未知键的兜底行为。
 - 添加回归测试，覆盖位置参数、缺失参数、百分号转义、异常索引和嵌套消息。
-- 本次提供 Linux amd64 / arm64 安装包，Windows 桌面 Demo 保持独立，不包含在本次发布中。
+- Windows 桌面版提供轻量和完整两种单文件。
+
+## v2.0.4 自动复活和聊天记录查找
+
+机器人收到自己的死亡通知或生命值归零时立即请求复活。Windows 的历史查找面板支持按内容和时间搜索、复制正文、定位高亮原文。详见 [更新说明](release-notes/v2.0.4.md)。

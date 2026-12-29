@@ -205,7 +205,7 @@ public sealed partial class MainWindow
             check("Chat console displays colored Minecraft spans and an interactive link",rendered?.Blocks.OfType<Paragraph>().SelectMany(paragraph=>paragraph.Inlines).OfType<Hyperlink>().Any()==true&&
                 rendered.Blocks.OfType<Paragraph>().SelectMany(paragraph=>paragraph.Inlines).OfType<Run>().Any(run=>run.Foreground is SolidColorBrush brush&&brush.Color!=Windows.UI.Color.FromArgb(255,212,212,212)),null);
             chat.ShowHistoryForVerification();
-            check("History overlay pane uses opaque theme surface",Descendants(chat).OfType<SplitView>().Single().PaneBackground is SolidColorBrush{Color.A:255,Opacity:1},null);
+            check("History uses a rounded opaque surface",Descendants(chat).OfType<SplitView>().Single().Pane is Border { Background:SolidColorBrush{Color.A:255,Opacity:1},CornerRadius.TopLeft:>0 },null);
             check("Chat messages contain no avatars",!Descendants(chat).OfType<PersonPicture>().Any(),null);
             check("Chat does not repeat server labels",!Descendants(chat).OfType<TextBlock>().Any(text=>text.Text==fixture.Host||text.Text=="青屿生存服"),null);
             var beforeClick=App.Session.Messages.Count;
@@ -215,24 +215,34 @@ public sealed partial class MainWindow
             await chat.RichClickForVerification(new MinecraftChatClickEvent("suggest_command","/confirm"));
             check("Minecraft suggest-command click does not send",chat.InputTextForVerification=="/confirm"&&App.Session.Messages.Count==beforeClick,null);
             chat.ClearInputForVerification();
+            ShowSettingsNotice(true,"配置已保存。");
+            await Task.Delay(400);
+            check("Notification finishes at bottom right",SettingsNotice.IsOpen&&
+                (SettingsNotice.RenderTransform is not TranslateTransform shift || Math.Abs(shift.X)<1),null);
+            SettingsNotice.IsOpen=false;
             chat.ShowHistoryForVerification();
             var today=DateTime.Today;
             chat.SetHistoryFiltersForVerification(today,TimeSpan.Zero,today,new TimeSpan(23,59,0),historyQueryToken);
             check("History UI combines time range and content keyword",chat.HistoryResultCount==1,null);
+            chat.JumpForVerification();await Task.Delay(200);
+            check("Locate a search result in the unfiltered conversation",chat.LocatedForVerification,null);
+            chat.ShowHistoryForVerification(false);
+            chat.ShowHistoryForVerification();
             chat.SetHistoryFiltersForVerification(null,TimeSpan.Zero,null,TimeSpan.Zero,"no-match-"+Guid.NewGuid().ToString("N"));
             check("History UI displays empty result",chat.HistoryResultCount==0,null);
-            chat.SetHistoryFiltersForVerification(null,TimeSpan.Zero,null,TimeSpan.Zero,null);
+            chat.SetHistoryFiltersForVerification(null,TimeSpan.Zero,null,new TimeSpan(23,59,0),null);
             check("History UI can reset filters",chat.HistoryResultCount==App.Session.History.Count,null);
             var measurements=new List<object>();
             foreach(var (width,height) in new[]{(1220,800),(800,720),(600,480)})
             {
+                SetTheme(width==800?ElementTheme.Light:ElementTheme.Dark);
                 AppWindow.Resize(new SizeInt32((int)(width*scale),(int)(height*scale)));await Task.Delay(350);
-                chat.SetHistoryPaneForVerification(true);await Task.Delay(200);Root.UpdateLayout();
+                chat.SetHistoryPaneForVerification(true);await Task.Delay(550);Root.UpdateLayout();
                 var status=chat.HistoryVerificationStatus;
                 var data=JsonSerializer.SerializeToElement(status);
                 check($"History pane opens on right {width}",data.GetProperty("paneOpen").GetBoolean()&&data.GetProperty("panePlacement").GetString()=="Right",null);
-                if(width==1220)check("Wide history pane uses inline layout",data.GetProperty("paneMode").GetString()=="Inline",null);
-                if(width==600)check("Narrow history pane uses overlay layout",data.GetProperty("paneMode").GetString()=="Overlay",null);
+                check($"History overlays without shrinking messages {width}",data.GetProperty("paneMode").GetString()=="Overlay"&&Math.Abs(data.GetProperty("splitWidth").GetDouble()-data.GetProperty("messageWidth").GetDouble())<5,null);
+                check($"Search results visible {width}",data.GetProperty("resultsHeight").GetDouble()>60,null);
                 check($"History results retain visible space {width}x{height}",data.GetProperty("messageHeight").GetDouble()>80,null);
                 check($"History filters remain reachable {width}x{height}",data.GetProperty("filtersHeight").GetDouble()>0,null);
                 check($"History time controls fit pane {width}",data.GetProperty("fromTimeWidth").GetDouble()<=data.GetProperty("filtersViewportWidth").GetDouble()+1&&data.GetProperty("untilTimeWidth").GetDouble()<=data.GetProperty("filtersViewportWidth").GetDouble()+1,null);
