@@ -106,6 +106,7 @@ public sealed class BackendService : IAsyncDisposable
                 start.Environment["MCBOT_DATA_DIR"] = DataDirectory;
                 start.Environment["MCBOT_CONTROL_SOCKET"] = ControlPath;
                 start.Environment["MCBOT_STATUS_FILE"] = Path.Combine(DataDirectory, "status.json");
+                start.Environment["MCBOT_DESKTOP_LOG"] = "1";
                 ct.ThrowIfCancellationRequested();
                 using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Rust 后端。");
                 using var registration = ct.Register(() =>
@@ -299,7 +300,9 @@ public sealed class BackendService : IAsyncDisposable
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
             or JsonException or InvalidOperationException or SocketException or OperationCanceledException or FormatException)
         {
-            ConnectionError = ex is OperationCanceledException ? "控制连接超时，正在重试。" : $"无法连接机器人，正在重试。{ex.Message}";
+            var detail = ex is OperationCanceledException ? "控制连接超时，正在重试。" : $"无法连接机器人，正在重试。{ex.GetType().Name}：{ex.Message}";
+            if(ConnectionError!=detail)RuntimeLog.Write(Path.Combine(DataDirectory,"runtime.log"),"error","后台连接",detail);
+            ConnectionError = detail;
         }
         finally { connecting.Release(); }
     }
@@ -312,7 +315,10 @@ public sealed class BackendService : IAsyncDisposable
                 message => MessageReceived?.Invoke(message), lifetime.Token);
         }
         catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or
-            OperationCanceledException or SocketException or InvalidDataException or TimeoutException) { }
+            OperationCanceledException or SocketException or InvalidDataException or TimeoutException)
+        {
+            if(!stopping&&!disposed)RuntimeLog.Write(Path.Combine(DataDirectory,"runtime.log"),"error","后台事件连接",ex.GetType().Name+"："+ex.Message);
+        }
         finally
         {
             var final = !stopping && !disposed && connection==channel ? await ReadStoppedKickAsync() : null;

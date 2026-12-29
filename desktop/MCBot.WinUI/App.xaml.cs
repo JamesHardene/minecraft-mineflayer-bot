@@ -11,6 +11,8 @@ public partial class App : Application
     public static Core.SettingsStore Settings { get; private set; } = CreateSettings();
     private static string DataDirectory => VerificationDirectory ?? (Backend is {} backend
         ? Path.GetDirectoryName(backend.ConfigFilePath)! : Core.BackendService.DefaultDirectory);
+    internal static string RuntimeLogFilePath => Path.Combine(VerificationDirectory ?? Backend?.DataDirectory ??
+        Path.Combine(Core.BackendService.DefaultDirectory,"data"),"runtime.log");
     public static Core.LoginPasswordStore LoginPassword { get; private set; } = new(
         VerificationDirectory==null?null:Path.Combine(DataDirectory,"login-password.json"),new Services.WindowsPasswordProtector());
     public static Core.SetupStateStore SetupState { get; private set; } = new(Path.Combine(DataDirectory,"setup-state.json"));
@@ -23,7 +25,8 @@ public partial class App : Application
     internal static Task<string?>? PendingSetupSave { get; set; }
 
     private static Core.ChatHistoryStore CreateHistory() =>
-        new(Path.Combine(DataDirectory,"chat-history.json"),sensitiveCommandProvider:()=>Settings.Get("MC_LOGIN_COMMAND"));
+        new(Path.Combine(DataDirectory,"chat-history.json"),sensitiveCommandProvider:()=>Settings.Get("MC_LOGIN_COMMAND"),
+            runtimeLogPath:RuntimeLogFilePath);
 
     private static Core.BackendService? TryCreateBackend()
     {
@@ -47,6 +50,7 @@ public partial class App : Application
         InitializeComponent();
         UnhandledException += (_, e) =>
         {
+            LogRuntimeError("界面异常",e.Exception.GetType().Name+"："+e.Exception.Message);
             try
             {
                 Directory.CreateDirectory(DataDirectory);
@@ -56,6 +60,10 @@ public partial class App : Application
             catch(UnauthorizedAccessException) { }
         };
     }
+    internal static void LogRuntimeError(string source,string detail) =>
+        Core.RuntimeLog.Write(RuntimeLogFilePath,"error",source,detail);
+    internal static void LogRuntimeInfo(string source,string detail) =>
+        Core.RuntimeLog.Write(RuntimeLogFilePath,"info",source,detail);
     private static string? ReadVerificationDirectory()
     {
         var args=Environment.GetCommandLineArgs();
@@ -127,6 +135,7 @@ public partial class App : Application
             await Session.ConnectIfRunningAsync(Settings);
             if(Closing)return;
             Main.SetReady(true);
+            LogRuntimeInfo("启动","桌面界面已就绪。");
         }
         catch(Exception ex)
         {

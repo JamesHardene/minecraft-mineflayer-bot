@@ -13,7 +13,7 @@ internal static class BackendTests
         var address="http://"+listener.LocalEndpoint;
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token=deadline.Token;
-        async Task<string> Respond(string body,int status=200)
+        async Task<string> Respond(string body,int status=200,string contentType="application/json")
         {
             using var client=await listener.AcceptTcpClientAsync(token);
             var stream=client.GetStream();
@@ -34,7 +34,7 @@ internal static class BackendTests
                 }
             }
             var payload=Encoding.UTF8.GetBytes(body);
-            await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n"),token);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status} Test\r\nContent-Type: {contentType}\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n"),token);
             await stream.WriteAsync(payload,token);
             return line;
         }
@@ -50,10 +50,36 @@ internal static class BackendTests
         var wikiResult=await backend.TestWikiAsync(settings,"",token);
         var path=await wiki;
         check("Rust Wiki default query and extract",path.StartsWith("GET /api.php?")&&Uri.UnescapeDataString(path).Contains("titles=信标")&&wikiResult.Contains("发射光柱"));
-        var denied=Respond("private backend detail",401);
+        const string apiKey="diagnostic-secret-key-1234";
+        if(await settings.SaveBatchAsync(new Dictionary<string,string>(),apiKey:apiKey) is {} secretError)throw new Exception(secretError);
+        var denied=Respond($"{{\"metadata\":\"{new string('x', 400)}\",\"error\":{{\"message\":\"Provider rejected \\u0064{apiKey[1..]}\"}}}}",401);
         try {await backend.TestAiAsync(settings,token);check("Rust AI auth failure",false);}
-        catch(InvalidOperationException e){check("Rust AI auth failure",e.Message.Contains("401")&&!e.Message.Contains("private backend detail"));}
+        catch(InvalidOperationException e)
+        {
+            var diagnostic=e.Message.Contains("401")&&e.Message.Contains("Provider rejected [API 密钥已隐藏]")&&!e.Message.Contains(apiKey);
+            check("Rust AI failure reports provider reason and hides API key",diagnostic);
+            if(!diagnostic)Console.WriteLine("AI diagnostic received: "+e.Message.Replace(apiKey,"[test key]"));
+        }
         await denied;
+        if(await settings.SetAsync("MC_AI_STREAM","true") is {} streamError)throw new Exception(streamError);
+        var streamFailure=Respond($"data: {{\"type\":\"error\",\"message\":\"Stream rejected {apiKey}\"}}\n\n",contentType:"text/event-stream");
+        try {await backend.TestAiAsync(settings,token);check("Rust AI reports SSE provider errors",false);}
+        catch(InvalidOperationException e){check("Rust AI reports SSE provider errors",
+            e.Message.Contains("Stream rejected [API 密钥已隐藏]")&&!e.Message.Contains(apiKey));}
+        await streamFailure;
+        async Task SendWikiFailures()
+        {
+            var error=JsonSerializer.Serialize(new {error=new {code="badrequest",info="MediaWiki refused this query "+new string('x',470)+" "+apiKey}});
+            await Respond(error);
+            await Respond(error);
+        }
+        var wikiFailure=SendWikiFailures();
+        try {await backend.TestWikiAsync(settings,"不存在",token);check("Rust Wiki reports errors from HTTP 200",false);}
+        catch(InvalidOperationException e){check("Rust Wiki reports errors from HTTP 200",
+            e.Message.Contains("HTTP 200")&&e.Message.Contains("MediaWiki refused this query")
+            &&!e.Message.Contains("diagnostic-"));}
+        await wikiFailure;
+        if(await settings.SaveBatchAsync(new Dictionary<string,string>(),apiKey:"") is {} clearError)throw new Exception(clearError);
         using var cancel=new CancellationTokenSource();
         var slow=backend.TestWikiAsync(settings,"红石",cancel.Token);
         using var pending=await listener.AcceptTcpClientAsync(token);
@@ -125,6 +151,8 @@ internal static class BackendTests
                 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 using var peer=await local.AcceptTcpClientAsync(deadline.Token);
                 check("Rust connecting status allows stop, blocks chat",!live.CanSend&&live.SwitchOn&&live.Status!="正在启动…");
+                var runtimeLog=Path.Combine(backend.DataDirectory,"runtime.log");
+                check("Desktop Rust backend writes readable runtime events",File.Exists(runtimeLog)&&File.ReadAllText(runtimeLog).Contains("[后台] 正在连接服务器"));
             }
             finally{await backend.StopAsync();}
             check("Rust test daemon exits without a stale endpoint",!live.Running&&!File.Exists(control));

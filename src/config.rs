@@ -1368,8 +1368,18 @@ pub async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Valu
                 crate::wiki::fetch_single_term_page(&base, term, &[], 400, seconds * 1000),
             ).await.map_err(|_| anyhow!("Wiki 查询超时，请检查地址或增加 Wiki 超时时间。"))?;
             let page = result.map_err(|e| {
-                if e.to_string().starts_with("Wiki API HTTP ") { e }
-                else { anyhow!("无法读取 Wiki，请检查网络和 MediaWiki 站点地址。") }
+                let mut diagnostic = e.to_string();
+                if !diagnostic.starts_with("Wiki API ") {
+                    return anyhow!("无法读取 Wiki，请检查网络和 MediaWiki 站点地址。");
+                }
+                for field in ["MC_AI_API_KEY", "MC_LOGIN_PASSWORD"] {
+                    if let Some(secret) = values.get(field).filter(|s| !s.is_empty()) {
+                        diagnostic = diagnostic.replace(secret, "[已隐藏]");
+                    }
+                }
+                let diagnostic: String = diagnostic.chars()
+                    .map(|c| if c.is_control() { ' ' } else { c }).take(512).collect();
+                anyhow!(diagnostic)
             })?.ok_or_else(|| anyhow!("未找到相关词条，请更换关键词或检查 Wiki 地址。"))?;
             let preview = if page.extract.is_empty() { &page.snippet } else { &page.extract };
             Ok(serde_json::json!({"ok":true,"result":{
@@ -1446,25 +1456,8 @@ pub async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Valu
                 max_tool_rounds: 0,
             }, None)
             .await.map_err(|e| {
-                // The desktop test must not echo provider error bodies or
-                // endpoints containing credentials into a visible message.
-                if req.stream.is_none() { return anyhow!(e); }
-                if e.is_timeout { return anyhow!("AI 请求超时，请检查网络或增加请求超时时间。"); }
-                match e.status {
-                    Some(code) => {
-                        let reason = match code {
-                            401 | 403 => "请检查 API 密钥和模型访问权限。",
-                            404 => "请检查 API 地址、接口协议和模型名称。",
-                            429 => "请求受限，请检查额度或稍后再试。",
-                            400 | 422 => "请检查模型、协议和请求参数。",
-                            _ => "服务未能处理请求，请稍后再试。",
-                        };
-                        anyhow!("HTTP {code}，{reason}")
-                    }
-                    None if e.message.contains("空内容") => anyhow!("AI 服务返回了空内容。"),
-                    None if e.message.contains("解析") => anyhow!("无法解析 AI 回复，请检查接口协议。"),
-                    None => anyhow!("无法连接 AI 服务，请检查 API 地址和网络。"),
-                }
+                // Keep the provider's diagnostic while excluding request URLs and secrets.
+                anyhow!(e.diagnostic())
             })?;
             Ok(serde_json::json!({ "ok": true, "result": res }))
         }

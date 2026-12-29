@@ -378,7 +378,7 @@ public sealed partial class ChatPage : Page
             data.SetText(entry.Text);Clipboard.SetContent(data);Clipboard.Flush();
             resultStatus.Text="已复制消息";
         }
-        catch(Exception){resultStatus.Text="复制失败，请重试";}
+        catch(Exception error){App.LogRuntimeError("复制聊天历史",error.GetType().Name+"："+error.Message);resultStatus.Text="复制失败，请重试";}
     }
     private Guid? jumpId;
     private void JumpTo(ChatHistoryEntry entry)
@@ -442,6 +442,7 @@ public sealed partial class ChatPage : Page
         }
         catch(Exception ex)
         {
+            App.LogRuntimeError("发送聊天消息",ex.GetType().Name+"："+ex.Message);
             if(inputVersion==clearedVersion&&input.Text.Length==0)
             {
                 input.Text=text;
@@ -464,7 +465,7 @@ public sealed partial class ChatPage : Page
             var position=input.SelectionStart;input.SelectedText=text;input.SelectionStart=position+text.Length;input.SelectionLength=0;
         }
         catch(Exception error) when(error is System.Runtime.InteropServices.COMException or UnauthorizedAccessException or InvalidOperationException)
-        {ShowNotice("无法读取此次粘贴内容，请重试。");}
+        {App.LogRuntimeError("读取剪贴板",error.GetType().Name+"："+error.Message);ShowNotice("无法读取此次粘贴内容，请重试。");}
     }
     private void ShowHistory(bool value)
     {
@@ -728,7 +729,7 @@ public sealed partial class ChatPage : Page
             }
         }
         catch(Exception error) when(error is System.Runtime.InteropServices.COMException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
-        {ShowNotice("未能完成此次消息交互。没有自动发送消息。");}
+        {App.LogRuntimeError("聊天消息交互",error.GetType().Name+"："+error.Message);ShowNotice("未能完成此次消息交互。没有自动发送消息。");}
     }
     private static SolidColorBrush ConsoleBrush(string? name)
     {

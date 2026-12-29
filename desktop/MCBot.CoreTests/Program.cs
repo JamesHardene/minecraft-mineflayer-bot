@@ -13,6 +13,16 @@ void Check(string name,bool condition)
 }
 var output=Path.GetFullPath(args.FirstOrDefault(a=>a!="--live")??"test-results");
 Directory.CreateDirectory(output);
+var runtimeLogPath=Path.Combine(output,"runtime-log-check","runtime.log");
+if(File.Exists(runtimeLogPath))File.Delete(runtimeLogPath);
+RuntimeLog.Write(runtimeLogPath,"error","AI 测试","HTTP 401：密钥无效\r\n服务拒绝请求");
+var runtimeLog=File.ReadAllText(runtimeLogPath);
+Check("Runtime log records operation and reason on one line",runtimeLog.Contains("[ERROR] [AI 测试]")&&runtimeLog.Contains("HTTP 401：密钥无效 服务拒绝请求")&&runtimeLog.Count(c=>c=='\n')==1);
+File.WriteAllText(runtimeLogPath,new string('x',4*1024*1024)+"\n保留的最近日志\n");
+RuntimeLog.Write(runtimeLogPath,"info","后台","新的日志");
+var retainedLog=File.ReadAllText(runtimeLogPath);
+Check("Runtime log keeps complete recent lines when capped",retainedLog.StartsWith("保留的最近日志\n")&&
+    retainedLog.Contains("[INFO] [后台] 新的日志")&&retainedLog.Count(c=>c=='\n')==2);
 await SetupTests.RunAsync(output,Check);
 await BackendTests.RunAsync(output,Check);
 await ChatHistoryTests.RunAsync(output,Check);

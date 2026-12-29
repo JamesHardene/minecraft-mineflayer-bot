@@ -71,6 +71,7 @@ public sealed class ChatHistoryStore
     private Task<bool>? writer;
     private TaskCompletionSource? flushSignal;
     private readonly Func<string?>? sensitiveCommandProvider;
+    private readonly string? runtimeLogPath;
     private const long MaximumFileBytes=16*1024*1024;
     public string? FilePath { get; }
     public int MaximumMessages { get; }
@@ -80,10 +81,10 @@ public sealed class ChatHistoryStore
     public IReadOnlyList<ChatHistoryEntry> Records { get { lock(gate)return records.ToArray(); } }
     public event Action? Changed;
     public event Action? PersistenceChanged;
-    public ChatHistoryStore(string? filePath=null,int maximumMessages=5000,Func<string?>? sensitiveCommandProvider=null)
+    public ChatHistoryStore(string? filePath=null,int maximumMessages=5000,Func<string?>? sensitiveCommandProvider=null,string? runtimeLogPath=null)
     {
         if(maximumMessages<1||maximumMessages>50000) throw new ArgumentOutOfRangeException(nameof(maximumMessages));
-        FilePath=filePath;MaximumMessages=maximumMessages;this.sensitiveCommandProvider=sensitiveCommandProvider;
+        FilePath=filePath;MaximumMessages=maximumMessages;this.sensitiveCommandProvider=sensitiveCommandProvider;this.runtimeLogPath=runtimeLogPath;
         if(filePath==null||!File.Exists(filePath)) return;
         try
         {
@@ -99,6 +100,7 @@ public sealed class ChatHistoryStore
         {
             // A damaged file is retained for deliberate recovery. It is never
             // overwritten by sample data or the next sent message.
+            LogPersistenceError("读取",error);
             PersistenceWarning="无法读取本地历史，当前仅保留本次会话的记录。可在历史面板中清空损坏文件后重新保存。";
             readFailed=true;
         }
@@ -264,11 +266,20 @@ public sealed class ChatHistoryStore
         }
         catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
         {
+            LogPersistenceError("保存",error);
             return false;
         }
         finally
         {
             try{if(File.Exists(temp))File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}
         }
+    }
+    private void LogPersistenceError(string operation,Exception error)
+    {
+        var path=runtimeLogPath;
+        if(path==null&&FilePath is {} historyPath)path=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(historyPath))!,"runtime.log");
+        if(path==null)return;
+        RuntimeLog.Write(path,
+            "error","聊天历史",$"{operation}失败。{error.GetType().Name}：{error.Message}");
     }
 }

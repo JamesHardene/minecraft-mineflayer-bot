@@ -619,11 +619,22 @@ async fn fetch_source(url: url::Url, timeout_ms: u64) -> Result<Value> {
         .header("Accept", "application/json")
         .timeout(Duration::from_millis(timeout_ms))
         .send()
-        .await?;
-    if !res.status().is_success() {
-        bail!("Wiki API HTTP {}", res.status().as_u16());
+        .await.map_err(|e| anyhow!("Wiki API {}", crate::ai::transport_reason(&e)))?;
+    let status = res.status();
+    let payload = res.json::<Value>().await;
+    let error = payload.as_ref().ok().and_then(|data| data.get("error")).filter(|value| !value.is_null());
+    if let Some(error) = error {
+        let detail = ["info", "message", "code"].iter()
+            .filter_map(|field| error.get(field).and_then(Value::as_str))
+            .map(str::trim).find(|text| !text.is_empty())
+            .map(|text| if text.len() <= 8192 { text } else { "服务商说明过长，已省略。" });
+        bail!("Wiki API HTTP {}，MediaWiki 返回错误{}", status.as_u16(),
+            detail.map(|detail| format!("：{detail}")).unwrap_or_default());
     }
-    Ok(res.json::<Value>().await?)
+    if !status.is_success() {
+        bail!("Wiki API HTTP {status}");
+    }
+    payload.map_err(|e| anyhow!("Wiki API {}", crate::ai::transport_reason(&e)))
 }
 
 fn encode_wiki_title_url(base_url: &str, title: &str) -> String {

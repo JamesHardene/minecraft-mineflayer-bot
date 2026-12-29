@@ -104,6 +104,7 @@ public sealed class SettingsPage : UserControl
                 request.Token.ThrowIfCancellationRequested();
                 var message=wiki?await backend.TestWikiAsync(App.Settings,keyword.Text,request.Token)
                     :await backend.TestAiAsync(App.Settings,request.Token);
+                App.LogRuntimeInfo(wiki?"Wiki 测试":"AI 测试","测试成功。");
                 result.Title=wiki?"Wiki 查询成功":"AI 测试成功";
                 result.Message=message;
                 result.Severity=InfoBarSeverity.Success;
@@ -111,6 +112,7 @@ public sealed class SettingsPage : UserControl
             catch(OperationCanceledException){result.Title="已取消测试";result.Message="";}
             catch(Exception ex)
             {
+                App.LogRuntimeError(wiki?"Wiki 测试":"AI 测试",$"{ex.GetType().Name}：{ex.Message}");
                 result.Title=wiki?"Wiki 查询失败":"AI 测试失败";
                 result.Message=ex.Message;
                 result.Severity=InfoBarSeverity.Error;

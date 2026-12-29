@@ -75,6 +75,7 @@ public sealed partial class MainWindow : Window
     }
     internal void ShowStartupError(string reason)
     {
+        App.LogRuntimeError("启动",reason);
         SettingsNotice.Severity=InfoBarSeverity.Error;
         SettingsNotice.Title="无法加载机器人配置";
         SettingsNotice.Message=reason;
@@ -84,6 +85,7 @@ public sealed partial class MainWindow : Window
     public void SetTheme(ElementTheme theme) => Root.RequestedTheme=theme;
     public void ShowSettingsNotice(bool succeeded,string message,string? settingName=null)
     {
+        if(!succeeded)App.LogRuntimeError(settingName??"配置",message);
         SettingsNotice.Severity=succeeded?InfoBarSeverity.Success:InfoBarSeverity.Error;
         SettingsNotice.Title=succeeded?"修改成功":$"{settingName??"配置"}修改失败";
         SettingsNotice.Message=message;
@@ -153,6 +155,7 @@ public sealed partial class MainWindow : Window
         }
         catch(Exception ex)
         {
+            App.LogRuntimeError("数据重置",ex.GetType().Name+"："+ex.Message);
             if(App.Main!=this)return;
             SetReady(true);
             ContentFrame.IsEnabled=true;

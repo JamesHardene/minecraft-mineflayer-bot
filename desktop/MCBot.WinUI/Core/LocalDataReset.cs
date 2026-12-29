@@ -40,7 +40,7 @@ internal static class LocalDataReset
         if(File.Exists(config+".lock"))throw new IOException("配置文件正在写入，请稍后重试。");
         Collect(root,[filename,"chat-history.json","setup-state.json","setup-state.json.tmp","login-password.json",
             "login-password.json.tmp","crash.txt"],name=>Temporary(name,filename)||Temporary(name,"chat-history.json",true));
-        Collect(data,["status.json","control.json","mcbot.log","control.json.daemon.lock","control.json.operation.lock"],
+        Collect(data,["status.json","control.json","mcbot.log","runtime.log","control.json.daemon.lock","control.json.operation.lock"],
             name=>Temporary(name,"status")||Temporary(name,"control"));
 
         // No recursive removal. Open the whole set before deleting any file so that an

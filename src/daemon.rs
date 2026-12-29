@@ -160,6 +160,69 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+#[cfg(windows)]
+fn write_runtime_log(level: &str, event: &str, fields: &Value) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    let label = match event {
+        "control tcp server listening" => "后台已启动",
+        "connecting to minecraft server" => "正在连接服务器",
+        "minecraft login completed" => "登录成功",
+        "minecraft spawn completed" => "已进入世界",
+        "server login command sent" => "已发送登录命令",
+        "server login command failed" => "发送登录命令失败",
+        "minecraft connection ended" => "已断开连接",
+        "minecraft server kicked the bot" => "被服务器踢出",
+        "minecraft client error" => "游戏连接失败",
+        "scheduled reconnect" => "已安排重连",
+        "ai whisper reply sent" => "AI 自动回复已发送",
+        "ai whisper reply failed" => "AI 自动回复失败",
+        "ai chat delivery failed" => "AI 消息发送失败",
+        "could not write status file" => "无法写入状态文件",
+        "stopping daemon after kick; manual start required" => "踢出后已停止，需手动启动",
+        _ if level == "error" || level == "warn" => event,
+        _ => return,
+    };
+    let mut detail = String::new();
+    for (key, title) in [("attempt","尝试次数"), ("delaySeconds","等待秒数"), ("reason","原因"), ("error","错误")] {
+        if let Some(value) = fields.get(key) {
+            if let Some(text) = value.as_str() {
+                let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                detail.push_str(&format!(" · {title}：{text}"));
+            } else if let Some(n) = value.as_u64() { detail.push_str(&format!(" · {title}：{n}")); }
+        }
+    }
+    let path = crate::config::default_data_dir().join("runtime.log");
+    let line = format!("[{}] [{}] [后台] {label}{}\n", chrono::Local::now().format("%F %T%.3f %:z"),
+        level.to_uppercase(), detail.chars().take(1000).collect::<String>());
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let append = |mut file: std::fs::File| -> std::io::Result<()> {
+        if file.metadata()?.len() + line.len() as u64 > MAX_BYTES {
+            let mut tail = vec![0; (MAX_BYTES / 2) as usize];
+            file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+            file.read_exact(&mut tail)?;
+            file.seek(SeekFrom::Start(0))?;
+            if let Some(index) = tail.iter().position(|&byte| byte == b'\n') {
+                file.write_all(&tail[index + 1..])?;
+            }
+            let length = file.stream_position()?;
+            file.set_len(length)?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(line.as_bytes())
+    };
+    // FILE_SHARE_READ allows diagnostics readers and serializes the two writers.
+    for attempt in 0..4 {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).share_mode(1).open(&path) {
+            Ok(file) => { let _ = append(file); break; }
+            Err(error) if error.raw_os_error() == Some(32) && attempt < 3 =>
+                std::thread::sleep(Duration::from_millis(8)),
+            Err(_) => break,
+        }
+    }
+}
+
 fn log_json(redactor: &Redactor, level: &str, message: &str, mut details: Value) {
     let mut map = serde_json::Map::new();
     map.insert("time".into(), Value::String(now_iso()));
@@ -171,6 +234,10 @@ fn log_json(redactor: &Redactor, level: &str, message: &str, mut details: Value)
         }
     }
     let redacted = redactor.redact_value(&Value::Object(map));
+    #[cfg(windows)]
+    if std::env::var_os("MCBOT_DESKTOP_LOG").is_some() {
+        write_runtime_log(level, message, &redacted);
+    }
     println!("{}", redacted);
 }
 
@@ -1369,7 +1436,7 @@ async fn request_ai_reply(
             None,
         )
         .await
-        .map_err(|e| (e.message, e.is_timeout))
+        .map_err(|e| (e.diagnostic(), e.is_timeout))
     };
 
     let cache_key = format!(
@@ -1730,7 +1797,7 @@ where
                 &shared.redactor,
                 "warn",
                 "ai tool calling unsupported, caching circuit breaker and falling back to pre-search wiki",
-                json!({ "sender": sender, "protocol": err.protocol, "error": err.message }),
+                json!({ "sender": sender, "protocol": err.protocol, "error": err.diagnostic() }),
             );
             run_pre_search(
                 "auto".into(),
@@ -1746,7 +1813,7 @@ where
             )
             .await
         }
-        Err(err) => Err((err.message, err.is_timeout)),
+        Err(err) => Err((err.diagnostic(), err.is_timeout)),
     }
 }
 

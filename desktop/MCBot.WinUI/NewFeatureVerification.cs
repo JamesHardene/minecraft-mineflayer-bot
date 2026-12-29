@@ -164,6 +164,9 @@ public sealed partial class MainWindow
             await SaveOwnWindowAsync(Path.Combine(directory,"wiki-test-controls.png"));
             NavigateTo("关于");await Task.Delay(300);
             var about=Descendants(ContentFrame).OfType<SettingRow>().ToArray();
+            var programLog=about.FirstOrDefault(row=>row.Title=="程序日志");
+            check("About opens the application runtime log",programLog?.Editor is Button logButton&&
+                AutomationProperties.GetName(logButton)=="打开程序日志"&&ToolTipService.GetToolTip(logButton)?.ToString()==App.RuntimeLogFilePath,null);
             var delete=about.Last().Editor as Button;
             check("About ends with red reset button and no duplicate links",delete?.Background is SolidColorBrush brush&&brush.Color.R>brush.Color.G&&
                 AutomationProperties.GetName(delete)=="删除所有数据"&&!about.Any(r=>r.Title is "运行后端" or "常用信息引导")&&

@@ -46,21 +46,21 @@ public sealed partial class AboutPage : Page
         theme.SelectionChanged+=(_,_)=>App.Main.SetTheme(theme.SelectedIndex switch{1=>ElementTheme.Light,2=>ElementTheme.Dark,_=>ElementTheme.Default});
         appearance.Children.Add(Ui.Group(Ui.Row("应用主题","默认跟随 Windows 的亮暗色与强调色",theme,"\uE790")));
         body.Children.Add(appearance);
-        var log=Ui.Button("打开日志","\uE8A5");
-        var logPath=Path.Combine(App.Backend?.DataDirectory??App.VerificationDirectory??Core.BackendService.DefaultDirectory,"mcbot.log");
+        var log=Ui.Button("打开程序日志","\uE8A5");
+        var logPath=App.RuntimeLogFilePath;
         ToolTipService.SetToolTip(log,logPath);
         log.Click+=async(_,_)=>
         {
             try
             {
-                if(!File.Exists(logPath)){App.Main.ShowSettingsNotice(false,"尚无运行日志，首次启动机器人后生成。","运行日志");return;}
+                if(!File.Exists(logPath)){App.Main.ShowSettingsNotice(false,"尚无程序运行记录。","程序日志");return;}
                 var file=await Windows.Storage.StorageFile.GetFileFromPathAsync(logPath);
                 if(!await Windows.System.Launcher.LaunchFileAsync(file))
-                    App.Main.ShowSettingsNotice(false,"请用文本编辑器打开 "+logPath,"运行日志");
+                    App.Main.ShowSettingsNotice(false,"请用文本编辑器打开 "+logPath,"程序日志");
             }
-            catch(Exception ex){App.Main.ShowSettingsNotice(false,ex.Message,"运行日志");}
+            catch(Exception ex){App.Main.ShowSettingsNotice(false,ex.Message,"程序日志");}
         };
-        appearance.Children.Add(Ui.Group(Ui.Row("运行日志","查看启动、服务器连接与重连记录",log,"\uE9D9")));
+        appearance.Children.Add(Ui.Group(Ui.Row("程序日志","查看 AI/Wiki 测试结果、错误原因、启动、连接和重连记录",log,"\uE9D9")));
         var reset=Ui.DestructiveButton("删除所有数据");
         reset.Click+=async(_,_)=>await App.Main.ConfirmResetAsync();
         appearance.Children.Add(Ui.Group(Ui.Row("重置应用","停止机器人并清除本机数据，恢复首次使用状态。",reset,"\uE74D")));

@@ -559,6 +559,7 @@ pub fn clean_reply_text(text: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct AiError {
     pub message: String,
+    provider_detail: Option<String>,
     pub status: Option<u16>,
     pub protocol: String,
     pub tools_unsupported: bool,
@@ -685,6 +686,7 @@ fn build_request_spec(
             status: None,
             protocol: protocol.to_string(),
             tools_unsupported: false,
+            provider_detail: None,
             is_timeout: false,
         });
     }
@@ -935,6 +937,7 @@ fn build_request_spec(
                 status: None,
                 protocol: other.to_string(),
                 tools_unsupported: false,
+                provider_detail: None,
                 is_timeout: false,
             });
         }
@@ -1390,6 +1393,94 @@ fn prompt_tokens(v: &Value) -> Option<u64> {
         .find_map(|path| v.pointer(path).and_then(Value::as_u64))
 }
 
+// Provider messages and request URLs can echo credentials or private prompts.
+// Only forward known response fields and locally generated descriptions.
+pub(crate) fn transport_reason(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() { return "请求超时，请检查网络或增加超时时间。"; }
+    if e.is_builder() { return "无法构造请求，请检查接口地址和请求头。"; }
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let s = cause.to_string().to_ascii_lowercase();
+        if s.contains("dns") || s.contains("lookup address") { return "DNS 解析失败，请检查域名和网络。"; }
+        if s.contains("certificate") || s.contains("tls") { return "TLS 握手或证书验证失败，请检查证书和系统时间。"; }
+        if s.contains("refused") || s.contains("10061") { return "目标拒绝连接，请检查端口和代理。"; }
+        source = cause.source();
+    }
+    if e.is_connect() { "无法建立网络连接，请检查地址、端口和代理。" }
+    else if e.is_decode() { "无法解析响应，请检查接口协议和返回格式。" }
+    else { "请求发送或响应读取失败，连接可能已中断。" }
+}
+
+impl AiError {
+    pub fn diagnostic(&self) -> String {
+        let reason = match self.status {
+            Some(code) => {
+                let hint = match code {
+                    401 => "身份验证失败，请检查 API 密钥。",
+                    403 => "访问被拒绝，请检查模型权限。",
+                    404 => "找不到接口或模型，请检查地址、协议和模型名称。",
+                    429 => "请求受限，请检查额度或稍后再试。",
+                    400 | 422 => "请求参数无效，请检查模型和协议。",
+                    500..=599 => "服务端或网关出错，请稍后重试。",
+                    _ => "服务未能处理请求。",
+                };
+                format!("HTTP {code}，{hint}")
+            }
+            None if self.is_timeout => "请求超时，请检查网络或增加超时时间。".into(),
+            None if self.message.starts_with("Unsupported AI protocol") => "不支持该接口协议。".into(),
+            None => self.message.clone(),
+        };
+        let detail = self.provider_detail.as_deref()
+            .map(|message| format!(" 服务商说明：{message}")).unwrap_or_default();
+        format!("{} · {reason}{detail}", ai_protocol_label(&self.protocol))
+    }
+}
+
+fn provider_error_detail(data: &Value, api_key: &str) -> Option<String> {
+    let message = ["/error/message", "/response/error/message", "/error_description", "/message", "/error/details/0/message"]
+        .iter().filter_map(|path| data.pointer(path).and_then(Value::as_str))
+        .map(str::trim).find(|message| !message.is_empty())?;
+    let message = redact_ai_key(message, api_key);
+    if message.is_empty() { return None; }
+    Some(message.chars().map(|c| if c.is_control() { ' ' } else { c }).take(240).collect())
+}
+
+fn redact_ai_key(text: &str, api_key: &str) -> String {
+    if api_key.is_empty() { text.into() } else { text.replace(api_key, "[API 密钥已隐藏]") }
+}
+
+fn has_response_error(data: &Value) -> bool {
+    data.get("error").is_some_and(|e| !e.is_null())
+        || data.pointer("/response/error").is_some_and(|e| !e.is_null())
+        || matches!(data["type"].as_str(), Some("error" | "response.failed"))
+}
+
+fn response_issue(data: &Value) -> Option<&'static str> {
+    for path in ["/promptFeedback/blockReason", "/candidates/0/finishReason",
+                 "/choices/0/finish_reason", "/stop_reason", "/delta/stop_reason",
+                 "/incomplete_details/reason", "/response/incomplete_details/reason",
+                 "/error/code", "/error/status", "/error/type"] {
+        match data.pointer(path).and_then(Value::as_str) {
+            Some("MAX_TOKENS" | "max_tokens" | "length" | "max_output_tokens") =>
+                return Some("达到输出上限（MAX_TOKENS），未生成可显示的正文。可降低推理强度或增加输出预算。"),
+            Some("SAFETY" | "content_filter" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "RECITATION" | "SPII") =>
+                return Some("服务的安全或内容策略拦截了请求或回复，请调整输入。"),
+            Some("MALFORMED_FUNCTION_CALL" | "tool_calls" | "tool_use") =>
+                return Some("模型返回了工具调用，没有可显示的正文。"),
+            Some("model_not_found" | "NOT_FOUND") => return Some("找不到指定模型或接口。"),
+            Some("invalid_api_key" | "UNAUTHENTICATED") => return Some("API 密钥验证失败。"),
+            Some("insufficient_quota" | "RESOURCE_EXHAUSTED") => return Some("服务额度或请求配额已耗尽。"),
+            _ => {}
+        }
+    }
+    if data.pointer("/promptFeedback/blockReason").is_some() { return Some("服务拦截了输入（promptFeedback.blockReason）。"); }
+    if has_response_error(data) {
+        return Some("响应中包含 error 错误对象，服务未能完成请求。");
+    }
+    if data.pointer("/choices/0/message/refusal").is_some_and(Value::is_string) { return Some("模型拒绝了请求。"); }
+    None
+}
+
 async fn execute_single_request(
     opts: &AiRequestOptions,
     protocol: &str,
@@ -1412,20 +1503,39 @@ async fn execute_single_request(
     }
 
     let response = req.send().await.map_err(|e| AiError {
-        message: e.to_string(),
+        message: transport_reason(&e).into(),
         status: None,
         protocol: protocol.to_string(),
         tools_unsupported: false,
+        provider_detail: None,
         is_timeout: e.is_timeout(),
     })?;
 
+    let http = response.status().as_u16();
+    let invalid = |reason: &str, provider_detail| AiError {
+        message: format!("HTTP {http} · {reason}"), protocol: protocol.into(),
+        provider_detail,
+        status: None, tools_unsupported: false, is_timeout: false,
+    };
     let headers_ms = started.elapsed().as_millis() as u64;
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        let err_body = response.text().await.unwrap_or_default();
-        let snippet: String = err_body.chars().take(260).collect();
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let remaining = (64 * 1024usize).saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if chunk.len() > remaining { break; }
+        }
+        let payload = serde_json::from_slice::<Value>(&body).ok();
+        let provider_detail = payload.as_ref().and_then(|data| provider_error_detail(data, &opts.api_key));
+        // Keep response text for protocol fallback detection. Only the selected
+        // provider field and status are exposed by diagnostic().
+        let safe_body = redact_ai_key(&String::from_utf8_lossy(&body), &opts.api_key);
+        let snippet: String = safe_body.chars().take(260).collect();
         return Err(AiError {
             message: format!("HTTP {}: {}", status, snippet),
+            provider_detail,
             status: Some(status),
             protocol: protocol.to_string(),
             tools_unsupported: false,
@@ -1440,17 +1550,29 @@ async fn execute_single_request(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if !stream || !content_type.contains("text/event-stream") {
+    if !content_type.contains("text/event-stream") {
         let data: Value = response.json().await.map_err(|e| AiError {
-            message: format!("解析 AI JSON 响应失败: {}", e),
+            message: format!("HTTP {http} · {}", if content_type.contains("text/html") {
+                "收到 HTML 网页，预期为 JSON，请检查 API 地址和代理。"
+            } else if e.is_decode() { "无法解析 AI JSON 响应，请检查接口协议。" } else { transport_reason(&e) }),
             status: None,
             protocol: protocol.to_string(),
             tools_unsupported: false,
+            provider_detail: None,
             is_timeout: e.is_timeout(),
         })?;
         let total_ms = started.elapsed().as_millis().max(1) as u64;
         let (text, output_tokens) = extract_text_non_stream(protocol, &data);
         let reply = clean_reply_text(&text);
+        if has_response_error(&data) || (reply.is_empty() && tools.is_none_or(|_| extract_tool_calls(protocol, &data).is_empty())) {
+            let reason = response_issue(&data).unwrap_or_else(|| {
+                if !text.trim().is_empty() { "回复只包含被过滤的内容，没有可显示的正文。" }
+                else if protocol == "gemini" && data.pointer("/candidates/0").is_none() { "响应缺少 candidates[0]，请检查是否支持 Gemini 原生协议。" }
+                else if protocol == "gemini" { "candidates[0].content.parts 中没有可显示的文本，可能仅返回了思考内容。" }
+                else { "JSON 响应中没有可显示的回复文本，请核对接口协议。" }
+            });
+            return Err(invalid(reason, provider_error_detail(&data, &opts.api_key)));
+        }
         let chars = reply.chars().count();
         let est_tokens = output_tokens.unwrap_or_else(|| ((chars as f64) * 0.7).round().max(1.0) as u64);
         let secs = (total_ms as f64) / 1000.0;
@@ -1490,6 +1612,10 @@ async fn execute_single_request(
     let mut ttft_ms: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
 
+    let mut issue = None;
+    let mut malformed = false;
+    let mut stream_error = false;
+    let mut stream_detail = None;
     let mut handle_line = |line: &str| {
         let trimmed = line.trim();
         if !trimmed.starts_with("data:") {
@@ -1500,6 +1626,11 @@ async fn execute_single_request(
             return;
         }
         if let Ok(payload) = serde_json::from_str::<Value>(data_str) {
+            if has_response_error(&payload) {
+                stream_error = true;
+                stream_detail = provider_error_detail(&payload, &opts.api_key).or(stream_detail.take());
+            }
+            issue = response_issue(&payload).or(issue);
             input_tokens = prompt_tokens(&payload).or(input_tokens);
             let (delta, toks) = extract_stream_event(protocol, &payload);
             if !delta.is_empty() {
@@ -1524,15 +1655,16 @@ async fn execute_single_request(
             if toks.is_some() {
                 output_tokens = toks;
             }
-        }
+        } else { malformed = true; }
     };
 
     while let Some(chunk) = byte_stream.next().await {
         let bytes = chunk.map_err(|e| AiError {
-            message: e.to_string(),
+            message: transport_reason(&e).into(),
             status: None,
             protocol: protocol.to_string(),
             tools_unsupported: false,
+            provider_detail: None,
             is_timeout: e.is_timeout(),
         })?;
         first_data_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
@@ -1553,6 +1685,11 @@ async fn execute_single_request(
     let total_ms = started.elapsed().as_millis().max(1) as u64;
     let ttft = ttft_ms.unwrap_or(total_ms);
     let reply = clean_reply_text(&raw_text);
+    if stream_error || reply.is_empty() {
+        return Err(invalid(issue.unwrap_or(if stream_error { "流式响应返回错误事件。" }
+            else if malformed { "流式响应的 data 字段不是有效 JSON。" }
+            else { "流式响应结束，未收到可显示的文本事件，请检查协议或关闭流式输出后重试。" }), stream_detail));
+    }
     let chars = reply.chars().count();
     let gen_ms = if total_ms.saturating_sub(ttft) > 30 {
         total_ms - ttft
@@ -1683,6 +1820,7 @@ async fn execute_with_tools<'a>(
         status: None,
         protocol: protocol.to_string(),
         tools_unsupported: false,
+        provider_detail: None,
         is_timeout: false,
     })
 }
@@ -1750,6 +1888,7 @@ pub async fn send_ai_request<'a>(
                     status: None,
                     protocol: requested.to_string(),
                     tools_unsupported: false,
+                    provider_detail: None,
                     is_timeout: false,
                 });
             }
@@ -1828,6 +1967,7 @@ pub async fn send_ai_request<'a>(
                                 status: None,
                                 protocol: "openai_chat".into(),
                                 tools_unsupported: false,
+                                provider_detail: None,
                                 is_timeout: false,
                             });
                         }
@@ -2033,7 +2173,7 @@ pub async fn run_ai_tool_self_test(
                     elapsed_ms,
                     tool_calls: calls,
                     reply: String::new(),
-                    error: Some(err.message),
+                    error: Some(err.diagnostic()),
                 });
             }
         }
@@ -2240,6 +2380,15 @@ pub fn parse_incoming_whisper(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ai_failures_report_provider_detail_and_content_rejection() {
+        let provider: serde_json::Value = serde_json::from_str(r#"{"error":{"message":"API key rejected by provider"}}"#).unwrap();
+        assert_eq!(provider_error_detail(&provider, "").as_deref(),Some("API key rejected by provider"));
+        let blocked: serde_json::Value = serde_json::from_str(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#).unwrap();
+        assert!(response_issue(&blocked).unwrap().contains("输出上限"));
+        let rejected: serde_json::Value = serde_json::from_str(r#"{"candidates":[{"finishReason":"SAFETY"}]}"#).unwrap();
+        assert!(response_issue(&rejected).unwrap().contains("安全"));
+    }
     use super::*;
 
     #[tokio::test]
