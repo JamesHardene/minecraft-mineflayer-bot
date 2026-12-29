@@ -54,6 +54,10 @@ public sealed partial class MainWindow
                 var right=ContentFrame.ActualWidth-p.X-body.ActualWidth;
                 var delta=left-right;
                 var scenario=$"{theme}-{mode}-{name}";
+                check($"Page fills host {scenario}",
+                    Math.Abs(page.ActualWidth-ContentFrame.ActualWidth)<=1 &&
+                    Math.Abs(page.ActualHeight-ContentFrame.ActualHeight)<=1,
+                    $"Page {page.ActualWidth}x{page.ActualHeight}, host {ContentFrame.ActualWidth}x{ContentFrame.ActualHeight}");
                 var passed=left>=23&&right>=23&&Math.Abs(delta)<=2&&body.ActualWidth<=1121;
                 check($"Balanced page canvas {scenario}",passed,$"left {left:0.00}, right {right:0.00}, delta {delta:0.00} effective px");
                 results.Add(new{scenario,state=presenter.State.ToString(),paneOpen=Nav.IsPaneOpen,
