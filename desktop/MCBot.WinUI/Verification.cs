@@ -122,10 +122,11 @@ public sealed partial class MainWindow
             foreach(var page in new[]{"配置","AI","主页","对话","关于","AI","配置","主页"}) NavigateTo(page);
             await Task.Delay(600);
             Check("Rapid navigation keeps final selection",CurrentPage=="主页"&&(string)((NavigationViewItem)Nav.SelectedItem).Tag=="主页");
-            var stackCount=ContentFrame.BackStackDepth;
-            NavigateTo("主页");Check("Same page does not duplicate history",ContentFrame.BackStackDepth==stackCount);
-            ContentFrame.GoBack(new Microsoft.UI.Xaml.Media.Animation.SuppressNavigationTransitionInfo());await Task.Delay(300);
-            Check("Back synchronizes navigation",(string)((NavigationViewItem)Nav.SelectedItem).Tag==CurrentPage);
+            Check("Navigation reuses one instance per page",pageInstances.Count==5&&
+                ReferenceEquals(pageInstances["主页"],home)&&ReferenceEquals(pageInstances["配置"],config)&&
+                ReferenceEquals(pageInstances["AI"],ai)&&ReferenceEquals(pageInstances["对话"],chat));
+            NavigateTo("主页");
+            Check("Selecting current page preserves its instance",ReferenceEquals(ContentFrame.Content,home));
             NavigateTo("主页");SetTheme(ElementTheme.Light);await Snapshot("09-home-light");
             var dpiScale=GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this))/96d;
             AppWindow.Resize(new SizeInt32((int)(800*dpiScale),(int)(720*dpiScale)));await Task.Delay(600);
