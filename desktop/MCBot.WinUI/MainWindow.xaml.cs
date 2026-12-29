@@ -1,0 +1,233 @@
+using MCBot.Core;
+using MCBot.Views;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Navigation;
+using Windows.Graphics;
+using Windows.UI.ViewManagement;
+using System.Runtime.InteropServices;
+
+namespace MCBot;
+
+public sealed partial class MainWindow : Window
+{
+    private readonly Dictionary<string,Type> pages = new()
+    {
+        ["主页"]=typeof(HomePage), ["配置"]=typeof(ConfigurationPage),
+        ["AI"]=typeof(AiPage), ["对话"]=typeof(ChatPage), ["关于"]=typeof(AboutPage)
+    };
+    private bool selecting;
+    private readonly UISettings uiSettings = new();
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? settingsNoticeTimer;
+    public string CurrentPage { get; private set; } = "主页";
+    public string? SearchTarget { get; private set; }
+    public MainWindow()
+    {
+        InitializeComponent();
+        Title = "MCBot";
+        SystemBackdrop = new MicaBackdrop();
+        ExtendsContentIntoTitleBar=true;
+        SetTitleBar(AppTitleBar);
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory,"Assets","MCBot.ico"));
+        if(AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth=560;
+            presenter.PreferredMinimumHeight=480;
+        }
+        var area=DisplayArea.GetFromWindowId(AppWindow.Id,DisplayAreaFallback.Primary).WorkArea;
+        var scale=GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this))/96d;
+        var width=Math.Min((int)(1220*scale),(int)(area.Width*.9));
+        var height=Math.Min((int)(800*scale),(int)(area.Height*.9));
+        AppWindow.MoveAndResize(new RectInt32(area.X+(area.Width-width)/2,area.Y+(area.Height-height)/2,width,height));
+        Root.ActualThemeChanged+=(_,_)=>ApplyCaptionTheme();
+        Root.SizeChanged+=(_,_)=>
+        {
+            SearchBox.Width=Root.ActualWidth<720?180:340;
+            AppTitleBar.Subtitle=Root.ActualWidth<780?"":"Rust 后端";
+        };
+        ApplyCaptionTheme();
+        AppWindow.Closing+=FlushBeforeClosing;
+        App.Session.StoppedByServer+=reason=>
+        {
+            SettingsNotice.Severity=InfoBarSeverity.Warning;
+            SettingsNotice.Title="被服务器踢出，机器人已停止";
+            SettingsNotice.Message=reason+"\n可在主页点击「打开」重新连接。";
+            ShowTimedNotice();
+        };
+        NavigateTo("主页");
+    }
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+    private void ApplyCaptionTheme()
+    {
+        AppWindow.TitleBar.ButtonBackgroundColor=Colors.Transparent;
+        AppWindow.TitleBar.ButtonInactiveBackgroundColor=Colors.Transparent;
+        AppWindow.TitleBar.ButtonForegroundColor=Root.ActualTheme==ElementTheme.Dark?Colors.White:Colors.Black;
+    }
+    internal void SetReady(bool ready)
+    {
+        Nav.IsEnabled=ready;
+        SearchBox.IsEnabled=ready;
+    }
+    internal void ShowStartupError(string reason)
+    {
+        SettingsNotice.Severity=InfoBarSeverity.Error;
+        SettingsNotice.Title="无法加载机器人配置";
+        SettingsNotice.Message=reason;
+        SettingsNotice.IsClosable=false;
+        SettingsNotice.IsOpen=true;
+    }
+    public void SetTheme(ElementTheme theme) => Root.RequestedTheme=theme;
+    public void ShowSettingsNotice(bool succeeded,string message,string? settingName=null)
+    {
+        SettingsNotice.Severity=succeeded?InfoBarSeverity.Success:InfoBarSeverity.Error;
+        SettingsNotice.Title=succeeded?"修改成功":$"{settingName??"配置"}修改失败";
+        SettingsNotice.Message=message;
+        ShowTimedNotice();
+    }
+    private void ShowTimedNotice()
+    {
+        SettingsNotice.IsOpen=true;
+        if(settingsNoticeTimer==null)
+        {
+            settingsNoticeTimer=Root.DispatcherQueue.CreateTimer();
+            settingsNoticeTimer.Tick+=(_,_)=>
+            {
+                settingsNoticeTimer.Stop();
+                SettingsNotice.IsOpen=false;
+            };
+        }
+        settingsNoticeTimer.Interval=TimeSpan.FromSeconds(4.5);
+        settingsNoticeTimer.Stop();
+        settingsNoticeTimer.Start();
+    }
+    private bool closeAfterSaving;
+    private bool closeInProgress;
+    private bool resetting;
+    internal void CloseAfterReset()
+    {
+        closeAfterSaving=true;
+        settingsNoticeTimer?.Stop();
+        Close();
+    }
+    internal async Task ConfirmResetAsync()
+    {
+        if(resetting||closeInProgress||App.Closing)return;
+        resetting=true;
+        try
+        {
+            var confirmation=AboutPage.ResetConfirmation(Root.XamlRoot);
+            if(await confirmation.ShowAsync()!=ContentDialogResult.Primary)return;
+            SetReady(false);
+            ContentFrame.IsEnabled=false;
+            SettingsNotice.IsOpen=false;
+            await App.ResetAsync();
+        }
+        catch(Exception ex)
+        {
+            if(App.Main!=this)return;
+            SetReady(true);
+            ContentFrame.IsEnabled=true;
+            SettingsNotice.Title="数据重置失败";
+            SettingsNotice.Message=ex.Message;
+            SettingsNotice.Severity=InfoBarSeverity.Error;
+            ShowTimedNotice();
+        }
+        finally{resetting=false;}
+    }
+    private async void FlushBeforeClosing(AppWindow sender,AppWindowClosingEventArgs args)
+    {
+        if(closeAfterSaving)return;
+        args.Cancel=true;
+        if(closeInProgress||resetting)return;
+        closeInProgress=true;
+        try
+        {
+            if(await App.FlushPendingEditsAsync() is {} warning)
+            {
+                // An open setup dialog already shows the save failure inline.
+                if(setupShowing)return;
+                var result=await new ContentDialog
+                {
+                    XamlRoot=Root.XamlRoot,RequestedTheme=Root.ActualTheme,
+                    Title="部分配置尚未保存",
+                    Content=warning+" 返回后可以重试，直接退出会丢失尚未保存的修改。",
+                    PrimaryButtonText="返回修改",SecondaryButtonText="仍然退出",
+                    DefaultButton=ContentDialogButton.Primary
+                }.ShowAsync();
+                if(result!=ContentDialogResult.Secondary)return;
+            }
+            if(setupShowing && App.PendingSetupSave!=null)return;
+            App.Closing=true;
+            SetReady(false);
+            ContentFrame.IsEnabled=false;
+            if(App.Backend!=null)await App.Backend.DisposeAsync();
+            while(!await App.Session.History.FlushAsync())
+            {
+                var result=await new ContentDialog
+                {
+                    XamlRoot=Root.XamlRoot,Title="本机聊天记录未保存",
+                    Content=App.Session.History.PersistenceWarning??"写入失败，请检查磁盘空间。",
+                    PrimaryButtonText="重试保存",SecondaryButtonText="仍然退出",
+                    DefaultButton=ContentDialogButton.Primary
+                }.ShowAsync();
+                if(result==ContentDialogResult.Secondary)break;
+            }
+            closeAfterSaving=true;
+            DispatcherQueue.TryEnqueue(Close);
+        }
+        finally{closeInProgress=false;}
+    }
+    private bool setupShowing;
+    internal async Task ShowFirstRunSetupAsync(bool reopening=false)
+    {
+        if(setupShowing||Root.XamlRoot==null)return;
+        setupShowing=true;
+        try {await new FirstRunSetupDialog(Root.XamlRoot,reopening).ShowAsync();}
+        finally {setupShowing=false;}
+    }
+    private NavigationTransitionInfo Transition() => uiSettings.AnimationsEnabled ? new EntranceNavigationTransitionInfo() : new SuppressNavigationTransitionInfo();
+    public void NavigateTo(string name,string? target=null)
+    {
+        if(!pages.TryGetValue(name,out var type)) return;
+        SearchTarget=target;
+        if(ContentFrame.CurrentSourcePageType==type)
+        {
+            if(target!=null && ContentFrame.Content is ISettingsHost host) host.Settings.Reveal(target);
+            return;
+        }
+        ContentFrame.Navigate(type,target,Transition());
+        if(Nav.DisplayMode!=NavigationViewDisplayMode.Expanded) Nav.IsPaneOpen=false;
+    }
+    private void NavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        if(!selecting && args.SelectedItem is NavigationViewItem item && item.Tag is string name) NavigateTo(name);
+    }
+    private void FrameNavigated(object sender, NavigationEventArgs e)
+    {
+        CurrentPage=pages.First(p=>p.Value==e.SourcePageType).Key;
+        selecting=true;
+        Nav.SelectedItem=Nav.MenuItems.Concat(Nav.FooterMenuItems).OfType<NavigationViewItem>().First(i=>(string)i.Tag==CurrentPage);
+        selecting=false;
+    }
+    private void PaneToggleRequested(TitleBar sender,object args) => Nav.IsPaneOpen=!Nav.IsPaneOpen;
+    private void SearchTextChanged(AutoSuggestBox sender,AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if(args.Reason!=AutoSuggestionBoxTextChangeReason.UserInput) return;
+        var query=sender.Text.Trim();
+        sender.ItemsSource=query.Length==0?null:Schema.All.Where(s=>s.SearchText.Contains(query,StringComparison.OrdinalIgnoreCase)).Take(12).Select(s=>new SearchHit(s)).ToArray();
+    }
+    private void SearchSubmitted(AutoSuggestBox sender,AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        var hit=args.ChosenSuggestion as SearchHit ?? Schema.All.Where(s=>s.SearchText.Contains(args.QueryText,StringComparison.OrdinalIgnoreCase)).Select(s=>new SearchHit(s)).FirstOrDefault();
+        if(hit!=null) { sender.IsSuggestionListOpen=false; NavigateTo(hit.Setting.Page,hit.Setting.Key); }
+    }
+    private record SearchHit(Setting Setting)
+    {
+        public override string ToString() => $"{Setting.Name} · {Setting.Page} / {Setting.Group}";
+    }
+}

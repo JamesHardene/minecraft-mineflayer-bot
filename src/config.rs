@@ -10,10 +10,136 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(unix)]
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/minecraft-bot/minecraft-bot.env";
 #[cfg(unix)]
 pub const SERVICE_GROUP: &str = "minecraft-bot";
 pub const DEFAULT_WIKI_BASE_URL: &str = "https://zh.minecraft.wiki";
+
+#[cfg(not(unix))]
+pub fn default_base_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_config_file() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(DEFAULT_CONFIG_FILE)
+    }
+    #[cfg(not(unix))]
+    {
+        default_base_dir().join("minecraft-bot.env")
+    }
+}
+
+pub fn resolve_config_file() -> PathBuf {
+    env::var("MCBOT_CONFIG_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_config_file)
+}
+
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/var/lib/minecraft-bot")
+    }
+    #[cfg(not(unix))]
+    {
+        env::var("MCBOT_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_base_dir().join("data"))
+    }
+}
+
+// The OS releases this handle even after a crash. A leftover file alone never
+// prevents a later start. Each endpoint owns a daemon lock and a CLI operation lock.
+#[cfg(not(unix))]
+pub fn try_control_lock(endpoint: &Path, role: &str) -> std::io::Result<fs::File> {
+    if let Some(parent) = endpoint.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut path = endpoint.as_os_str().to_owned();
+    path.push(format!(".{role}.lock"));
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    options.write(true).create(true).truncate(false).open(path)
+}
+
+pub fn default_control_endpoint() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/run/minecraft-bot/control.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        default_data_dir().join("control.json")
+    }
+}
+
+#[cfg(not(unix))]
+pub fn default_log_file() -> PathBuf {
+    default_data_dir().join("mcbot.log")
+}
+
+#[cfg(not(unix))]
+pub fn ensure_portable_config_exists() -> Result<PathBuf> {
+    let cfg_path = resolve_config_file();
+    if !cfg_path.exists() {
+        if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let starter = concat!(
+            "# Minecraft Idle Bot (Windows Portable) Configuration\n",
+            "MC_HOST=\"play.example.com\"\n",
+            "MC_PORT=\"25565\"\n",
+            "MC_USERNAME=\"BotName\"\n",
+            "MC_AUTH=\"offline\"\n",
+            "MC_VERSION=\"26.1\"\n",
+            "MC_SERVER_NAME=\"我的服务器\"\n",
+            "MC_LOGIN_DELAY_SECONDS=\"3\"\n",
+            "MC_LOGIN_COMMAND=\"/l\"\n",
+            "MC_ANTIAFK=\"true\"\n",
+            "MC_PHYSICS_ENABLED=\"false\"\n",
+            "MC_AUTO_RECONNECT=\"true\"\n",
+            "MC_STOP_ON_KICK=\"true\"\n",
+            "MC_AI_ENABLED=\"false\"\n",
+            "MC_AI_PROTOCOL=\"auto\"\n",
+            "MC_AI_MODEL=\"gpt-4o-mini\"\n",
+            "MC_AI_REPLY_COMMAND=\"/m\"\n",
+            "MC_AI_WIKI_MODE=\"auto\"\n",
+            "MC_AI_WIKI_BASE_URL=\"https://zh.minecraft.wiki\"\n"
+        );
+        fs::write(&cfg_path, starter.as_bytes())?;
+    }
+    Ok(cfg_path)
+}
+
+#[cfg(not(unix))]
+pub fn load_env_file_defaults(config_path: &Path) -> Result<bool> {
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(config_path)?;
+    let map = parse_env_content(&raw);
+    for (k, v) in map {
+        if env::var_os(&k).is_none() {
+            env::set_var(&k, &v);
+        }
+    }
+    Ok(true)
+}
 
 pub const DEFAULT_AI_SYSTEM_PROMPT: &str = "你是 Minecraft 服务器里的友好玩家助手，请用简短自然的中文回复私信。回答 MC 问题时先直接给出明确结论（能/不能/分条件），再用 1-2 句说清核心机制和 Java/基岩版差异（如有），一次说透。已提供 Wiki 参考资料时直接以资料为准作答；被追问是否确定时直接说明依据或明确指出资料未覆盖之处，禁止和稀泥或说「我也不太确定」。严禁在结尾反问「要不要我帮你再查/确认/展开」等诱导追问的话。禁止使用 Markdown，尽量控制在 120 字以内。";
 
@@ -351,20 +477,18 @@ fn parse_player_set(raw: &str) -> HashSet<String> {
 
 impl BotConfig {
     pub fn from_env() -> Result<Self> {
-        let data_dir = PathBuf::from(
-            env_str("MCBOT_DATA_DIR")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "/var/lib/minecraft-bot".to_string()),
-        );
+        let data_dir = env_str("MCBOT_DATA_DIR")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_data_dir);
         let status_file = env_str("MCBOT_STATUS_FILE")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("status.json"));
-        let control_socket = PathBuf::from(
-            env_str("MCBOT_CONTROL_SOCKET")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "/run/minecraft-bot/control.sock".to_string()),
-        );
+        let control_socket = env_str("MCBOT_CONTROL_SOCKET")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_control_endpoint);
         let control_max_text = int_env("MCBOT_CONTROL_MAX_TEXT", 256, 32, 4096)? as usize;
 
         let host = required_env("MC_HOST")?;
@@ -1006,6 +1130,9 @@ pub fn write_env_atomic(
     values: &HashMap<String, String>,
     original_content: &str,
 ) -> Result<()> {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
     let lock_path = PathBuf::from(format!("{}.lock", config_path.display()));
     let mut lock_file = None;
     for attempt in 0..2 {
@@ -1069,6 +1196,7 @@ pub fn write_env_atomic(
         Ok(())
     })();
 
+    drop(_guard);
     let _ = fs::remove_file(&lock_path);
     write_res
 }
@@ -1094,6 +1222,7 @@ struct ConfigAdminRequest {
     service_tier: Option<String>,
     timeout_seconds: Option<u64>,
     prompt: Option<String>,
+    stream: Option<bool>,
     wiki_base_url: Option<String>,
     wiki_timeout_seconds: Option<u64>,
 }
@@ -1162,6 +1291,13 @@ fn resolve_req_api_key(req: &ConfigAdminRequest, saved: &HashMap<String, String>
 
 pub async fn run_config_admin_stdin() -> i32 {
     use std::io::Read;
+    #[cfg(not(unix))]
+    if !resolve_config_file().exists() {
+        if let Err(e) = ensure_portable_config_exists() {
+            println!("{}", serde_json::json!({ "ok": false, "error": e.to_string() }));
+            return 1;
+        }
+    }
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
         println!(
@@ -1171,9 +1307,7 @@ pub async fn run_config_admin_stdin() -> i32 {
         return 1;
     }
 
-    let config_path = PathBuf::from(
-        env::var("MCBOT_CONFIG_FILE").unwrap_or_else(|_| DEFAULT_CONFIG_FILE.to_string()),
-    );
+    let config_path = resolve_config_file();
 
     match handle_config_admin(&config_path, &input).await {
         Ok(val) => {
@@ -1190,7 +1324,7 @@ pub async fn run_config_admin_stdin() -> i32 {
     }
 }
 
-async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
+pub async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
     let req: ConfigAdminRequest =
         serde_json::from_str(if input.trim().is_empty() { "{}" } else { input })?;
 
@@ -1217,6 +1351,31 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
                 .to_ascii_lowercase();
             let probe = crate::ai::detect_ai_provider(&api_url, &api_key, &pref_proto, 10_000).await;
             Ok(serde_json::json!({ "ok": true, "probe": probe }))
+        }
+        "wiki_test" => {
+            let base = normalize_wiki_base_url(
+                values.get("MC_AI_WIKI_BASE_URL").map(String::as_str).unwrap_or_default(),
+            );
+            let term = req.prompt.as_deref().unwrap_or("").trim();
+            let term = if term.is_empty() { "信标" } else { term };
+            let seconds = values.get("MC_AI_WIKI_TIMEOUT_SECONDS")
+                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).clamp(2, 15);
+            let started = std::time::Instant::now();
+            // Use the bot's title lookup and search fallback, but surface network
+            // errors instead of treating a failed request as an empty AI context.
+            let result = tokio::time::timeout(
+                Duration::from_secs(seconds),
+                crate::wiki::fetch_single_term_page(&base, term, &[], 400, seconds * 1000),
+            ).await.map_err(|_| anyhow!("Wiki 查询超时，请检查地址或增加 Wiki 超时时间。"))?;
+            let page = result.map_err(|e| {
+                if e.to_string().starts_with("Wiki API HTTP ") { e }
+                else { anyhow!("无法读取 Wiki，请检查网络和 MediaWiki 站点地址。") }
+            })?.ok_or_else(|| anyhow!("未找到相关词条，请更换关键词或检查 Wiki 地址。"))?;
+            let preview = if page.extract.is_empty() { &page.snippet } else { &page.extract };
+            Ok(serde_json::json!({"ok":true,"result":{
+                "title":page.title, "preview":preview.chars().take(140).collect::<String>(),
+                "totalMs":started.elapsed().as_millis()
+            }}))
         }
         "ai_test" => {
             let api_url = req
@@ -1261,6 +1420,9 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "请用一句话简短打个招呼，不超过20个字。".into());
 
+            if api_url.trim().is_empty() {
+                bail!("请先填写 API 地址。");
+            }
             let res = crate::ai::send_ai_request(crate::ai::AiRequestOptions {
                 api_url,
                 api_key,
@@ -1275,7 +1437,7 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
                 service_tier,
                 max_tokens: 160,
                 timeout_ms: timeout_sec * 1000,
-                stream: true,
+                stream: req.stream.unwrap_or(true),
                 preview: None,
                 allow_chat_fallback: None,
                 tools: None,
@@ -1283,7 +1445,27 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
                 downgrade_on_silent_tool_ignore: false,
                 max_tool_rounds: 0,
             }, None)
-            .await?;
+            .await.map_err(|e| {
+                // The desktop test must not echo provider error bodies or
+                // endpoints containing credentials into a visible message.
+                if req.stream.is_none() { return anyhow!(e); }
+                if e.is_timeout { return anyhow!("AI 请求超时，请检查网络或增加请求超时时间。"); }
+                match e.status {
+                    Some(code) => {
+                        let reason = match code {
+                            401 | 403 => "请检查 API 密钥和模型访问权限。",
+                            404 => "请检查 API 地址、接口协议和模型名称。",
+                            429 => "请求受限，请检查额度或稍后再试。",
+                            400 | 422 => "请检查模型、协议和请求参数。",
+                            _ => "服务未能处理请求，请稍后再试。",
+                        };
+                        anyhow!("HTTP {code}，{reason}")
+                    }
+                    None if e.message.contains("空内容") => anyhow!("AI 服务返回了空内容。"),
+                    None if e.message.contains("解析") => anyhow!("无法解析 AI 回复，请检查接口协议。"),
+                    None => anyhow!("无法连接 AI 服务，请检查 API 地址和网络。"),
+                }
+            })?;
             Ok(serde_json::json!({ "ok": true, "result": res }))
         }
         "ai_tool_test" => {
@@ -1415,7 +1597,7 @@ async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Value> {
             write_env_atomic(config_path, &values, &original_content)?;
             Ok(build_get_response(&values))
         }
-        _ => bail!("action must be get, update, ai_probe, ai_test, or ai_tool_test"),
+        _ => bail!("action must be get, update, ai_probe, ai_test, wiki_test, or ai_tool_test"),
     }
 }
 

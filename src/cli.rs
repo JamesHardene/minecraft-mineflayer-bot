@@ -1,12 +1,12 @@
 use crate::ai::{ai_protocol_label, analyze_ai_url, parse_incoming_whisper};
 use crate::config::{
-    mask_secret, normalize_url_input, normalize_wiki_base_url, AI_PROTOCOLS,
-    DEFAULT_WIKI_BASE_URL, MC_WIKI_MODES,
+    default_control_endpoint, default_data_dir, mask_secret, normalize_url_input,
+    normalize_wiki_base_url, AI_PROTOCOLS, DEFAULT_WIKI_BASE_URL, MC_WIKI_MODES,
 };
 use crate::wiki::{search_minecraft_wiki, wiki_mode_label, WikiSearchOptions};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, FixedOffset, Utc};
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -14,11 +14,10 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const REFRESH_MS: u64 = 2000;
@@ -27,17 +26,22 @@ fn status_file_path() -> String {
     env::var("MCBOT_STATUS_FILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/var/lib/minecraft-bot/status.json".to_string())
+        .unwrap_or_else(|| {
+            default_data_dir()
+                .join("status.json")
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
-#[cfg(unix)]
 fn control_socket_path() -> String {
     env::var("MCBOT_CONTROL_SOCKET")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/run/minecraft-bot/control.sock".to_string())
+        .unwrap_or_else(|| default_control_endpoint().to_string_lossy().into_owned())
 }
 
+#[cfg(unix)]
 fn service_name() -> String {
     env::var("MCBOT_SERVICE_NAME")
         .ok()
@@ -45,6 +49,7 @@ fn service_name() -> String {
         .unwrap_or_else(|| "minecraft-bot.service".to_string())
 }
 
+#[cfg(unix)]
 fn config_admin_bin() -> String {
     env::var("MCBOT_CONFIG_ADMIN")
         .ok()
@@ -52,6 +57,7 @@ fn config_admin_bin() -> String {
         .unwrap_or_else(|| "/usr/local/sbin/mcbot-config".to_string())
 }
 
+#[cfg(unix)]
 fn update_helper_bin() -> String {
     env::var("MCBOT_UPDATE_HELPER")
         .ok()
@@ -78,15 +84,9 @@ fn paint(code: &str, value: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn is_root() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    unsafe { libc::geteuid() == 0 }
 }
 
 fn read_status() -> Value {
@@ -199,7 +199,6 @@ fn format_time_utc8(iso: Option<&str>) -> String {
     dt.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-#[cfg(unix)]
 pub fn format_clock_time_utc8(iso: Option<&str>) -> String {
     let dt = iso
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -340,6 +339,9 @@ fn watch_status() -> Result<()> {
             io::stdout().flush()?;
             if event::poll(Duration::from_millis(REFRESH_MS))? {
                 if let Event::Key(k) = event::read()? {
+                    if k.kind != KeyEventKind::Press {
+                        continue;
+                    }
                     if k.code == KeyCode::Char('q')
                         || k.code == KeyCode::Char('Q')
                         || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
@@ -410,8 +412,110 @@ async fn one_shot_control(op: &str, text: &str) -> Result<Value> {
 }
 
 #[cfg(not(unix))]
-async fn one_shot_control(_op: &str, _text: &str) -> Result<Value> {
-    bail!("Unix 控制 socket 仅在 Linux/Unix 环境下可用")
+#[derive(serde::Deserialize)]
+struct WindowsControl {
+    host: String,
+    port: u16,
+    token: String,
+    pid: u32,
+}
+
+#[cfg(not(unix))]
+impl WindowsControl {
+    fn parse(raw: &str) -> Result<Self> {
+        let endpoint: Self = serde_json::from_str(raw)?;
+        if endpoint.host != "127.0.0.1"
+            || endpoint.port == 0
+            || endpoint.pid == 0
+            || endpoint.token.len() != 32
+            || !endpoint.token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            bail!("本地控制端点无效");
+        }
+        Ok(endpoint)
+    }
+
+    // The synchronous CLI menu also calls this on a Tokio runtime thread.
+    // Bound every read and require a matching reply before reporting success.
+    fn request(&self, op: &str) -> Result<Value> {
+        use std::io::{BufRead, Read};
+        let addr = ([127, 0, 0, 1], self.port).into();
+        let timeout = Duration::from_millis(600);
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
+        let id = rand::random::<u32>();
+        writeln!(stream, "{}", json!({"id": id, "op": op, "token": self.token}))?;
+        let mut line = String::new();
+        io::BufReader::new(stream).take(1024 * 1024).read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        if reply["ok"] != true || reply["op"] != op || reply["id"] != id {
+            bail!("机器人未确认控制请求 {op}");
+        }
+        if op == "status" && reply["status"]["processPid"] != self.pid {
+            bail!("机器人进程与控制端点不匹配");
+        }
+        Ok(reply)
+    }
+}
+
+#[cfg(not(unix))]
+fn read_windows_control_info() -> Result<WindowsControl> {
+    let path = control_socket_path();
+    let raw = fs::read_to_string(&path)
+        .map_err(|_| anyhow!("机器人未运行或尚未就绪（找不到 {}）", path))?;
+    WindowsControl::parse(&raw)
+}
+
+#[cfg(not(unix))]
+async fn one_shot_control(op: &str, text: &str) -> Result<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    let WindowsControl { host, port, token, .. } = read_windows_control_info()?;
+    let addr = format!("{}:{}", host, port);
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| anyhow!("连接本地控制端口超时（{}），请确认机器人正在运行", addr))?
+        .map_err(|e| anyhow!("无法连接本地控制端口（{}）：{}", addr, e))?;
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+
+    let req_id = format!(
+        "cli-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let payload = json!({ "id": req_id, "token": token, "op": op, "text": text });
+    w.write_all(format!("{}\n", payload).as_bytes()).await?;
+    w.flush().await?;
+
+    let mut line = String::new();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                bail!("控制连接已关闭");
+            }
+            let msg: Value = serde_json::from_str(line.trim())?;
+            if msg.get("id").and_then(Value::as_str) == Some(req_id.as_str()) {
+                if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                    return Ok(msg);
+                }
+                let err = msg
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("机器人拒绝了请求");
+                bail!("{}", err);
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("等待机器人响应超时"))?
 }
 
 #[cfg(unix)]
@@ -525,13 +629,120 @@ async fn chat_console() -> Result<()> {
 
 #[cfg(not(unix))]
 async fn chat_console() -> Result<()> {
-    bail!("mcbot chat 需要 Linux/Unix 控制 socket 环境")
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("mcbot chat 需要交互式终端；请使用 mcbot say 或 mcbot command 发送单条内容");
+    }
+
+    let WindowsControl { host, port, token, .. } = read_windows_control_info()?;
+    let addr = format!("{}:{}", host, port);
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| anyhow!("连接本地控制端口超时（{}），请确认机器人正在运行", addr))?
+        .map_err(|e| anyhow!("无法连接本地控制端口（{}）：{}", addr, e))?;
+    let (r, mut w) = stream.into_split();
+    let mut sock_reader = BufReader::new(r);
+
+    let sub_req = json!({ "id": "subscribe", "token": token, "op": "subscribe" });
+    w.write_all(format!("{}\n", sub_req).as_bytes()).await?;
+    w.flush().await?;
+
+    println!("输入普通文本让机器人发言；以 / 开头的内容会作为 Minecraft 指令发送。");
+    println!(":status 查看状态，:help 查看帮助，:quit 或 :exit 退出。");
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+    let mut sock_line = String::new();
+    let mut in_line = String::new();
+
+    loop {
+        sock_line.clear();
+        in_line.clear();
+        tokio::select! {
+            res = sock_reader.read_line(&mut sock_line) => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        println!("\n控制连接已关闭。");
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(msg) = serde_json::from_str::<Value>(sock_line.trim()) {
+                            let ev = msg.get("event").and_then(Value::as_str).unwrap_or("");
+                            let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
+                            if ev == "message" {
+                                let t = format_clock_time_utc8(msg.get("time").and_then(Value::as_str));
+                                let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                                print!("\r\x1b[K{}\n> ", paint("33", &format!("[{}] {}", t, text)));
+                                io::stdout().flush()?;
+                            } else if ev == "status" {
+                                let st = msg.get("status").and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("-");
+                                print!("\r\x1b[K{}\n> ", paint("90", &format!("[状态] {}", st)));
+                                io::stdout().flush()?;
+                            } else if op == "status" && msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                                if let Some(st) = msg.get("status") {
+                                    print!("\r\x1b[K{}\n> ", render_status(st));
+                                    io::stdout().flush()?;
+                                }
+                            } else if (op == "say" || op == "command") && msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                                let txt = msg.get("text").or_else(|| msg.get("command")).and_then(Value::as_str).unwrap_or("");
+                                print!("\r\x1b[K{}\n> ", paint("32", &format!("[已发送] {}", txt)));
+                                io::stdout().flush()?;
+                            } else if msg.get("id").is_some() && msg.get("ok").and_then(Value::as_bool) == Some(false) {
+                                let err = msg.get("error").and_then(Value::as_str).unwrap_or("请求失败");
+                                print!("\r\x1b[K{}\n> ", paint("31", &format!("[错误] {}", err)));
+                                io::stdout().flush()?;
+                            }
+                        }
+                    }
+                }
+            }
+            res = stdin_reader.read_line(&mut in_line) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let input = in_line.trim();
+                        if input.is_empty() {
+                            print!("> ");
+                            io::stdout().flush()?;
+                            continue;
+                        }
+                        if input == ":quit" || input == ":exit" {
+                            break;
+                        }
+                        if input == ":help" {
+                            println!("输入普通文本让机器人发言；以 / 开头的内容会作为 Minecraft 指令发送。");
+                            println!(":status 查看状态，:help 查看帮助，:quit 或 :exit 退出。");
+                            print!("> ");
+                            io::stdout().flush()?;
+                            continue;
+                        }
+                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+                        let req = if input == ":status" {
+                            json!({ "id": format!("status-{}", ts), "token": token, "op": "status" })
+                        } else if input.starts_with('/') {
+                            json!({ "id": format!("command-{}", ts), "token": token, "op": "command", "text": input })
+                        } else {
+                            json!({ "id": format!("say-{}", ts), "token": token, "op": "say", "text": input })
+                        };
+                        w.write_all(format!("{}\n", req).as_bytes()).await?;
+                        w.flush().await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
-// Systemd / Config Admin Helpers
+// Systemd / Windows Background Process & Config Admin Helpers
 // ============================================================================
 
+#[cfg(unix)]
 fn run_systemctl(action: &str) -> Result<()> {
     let svc = service_name();
     let status = if is_root() {
@@ -547,6 +758,7 @@ fn run_systemctl(action: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_service_state() -> (String, String) {
     let svc = service_name();
     let query = |action: &str| -> String {
@@ -568,6 +780,7 @@ fn read_service_state() -> (String, String) {
     (query("is-active"), query("is-enabled"))
 }
 
+#[cfg(unix)]
 fn config_admin_request(request: &Value) -> Result<Value> {
     let bin = config_admin_bin();
     let mut cmd = if is_root() {
@@ -582,6 +795,287 @@ fn config_admin_request(request: &Value) -> Result<Value> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "{}", request)?;
+    }
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last_line = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last();
+    let Some(line) = last_line else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "{}",
+            if stderr.is_empty() {
+                "配置管理器没有返回结果".into()
+            } else {
+                stderr
+            }
+        );
+    };
+    let resp: Value = serde_json::from_str(line)?;
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("配置更新失败");
+        bail!("{}", err);
+    }
+    Ok(resp)
+}
+
+#[cfg(not(unix))]
+fn ensure_windows_config_exists() -> Result<std::path::PathBuf> {
+    crate::config::ensure_portable_config_exists()
+}
+
+#[cfg(not(unix))]
+fn is_windows_daemon_alive() -> bool {
+    read_windows_control_info().and_then(|info| info.request("status")).is_ok()
+}
+
+#[cfg(not(unix))]
+fn read_service_state() -> (String, String) {
+    if is_windows_daemon_alive() {
+        ("active".to_string(), "后台进程".to_string())
+    } else {
+        ("inactive".to_string(), "便携模式".to_string())
+    }
+}
+
+#[cfg(not(unix))]
+fn stop_windows_daemon() -> Result<()> {
+    let path = std::path::PathBuf::from(control_socket_path());
+    if !path.try_exists()? {
+        crate::config::try_control_lock(&path, "daemon")
+            .map_err(|e| anyhow!("后台仍在启动或关闭，暂时无法停止：{e}"))?;
+        return Ok(());
+    }
+    let info = read_windows_control_info()?;
+    if let Err(err) = info.request("status") {
+        if err.downcast_ref::<io::Error>().map(io::Error::kind) == Some(io::ErrorKind::ConnectionRefused) {
+            // Only clean up a stale endpoint while no daemon owns it.
+            let _guard = crate::config::try_control_lock(&path, "daemon")?;
+            if read_windows_control_info()?.token == info.token {
+                fs::remove_file(&path)?;
+                return Ok(());
+            }
+        }
+        bail!("无法确认后台身份，未停止任何进程：{err}");
+    }
+    info.request("shutdown")?;
+    for _ in 0..50 {
+        if !path.try_exists()? && crate::config::try_control_lock(&path, "daemon").is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("后台未在规定时间内退出，未强制结束进程")
+}
+
+#[cfg(not(unix))]
+fn start_windows_daemon() -> Result<()> {
+    if is_windows_daemon_alive() {
+        return Ok(());
+    }
+    let cfg_path = ensure_windows_config_exists()?;
+    let raw_cfg = fs::read_to_string(&cfg_path)?;
+    let map = crate::config::parse_env_content(&raw_cfg);
+    let host = map.get("MC_HOST").map(|s| s.trim()).unwrap_or("");
+    let user = map.get("MC_USERNAME").map(|s| s.trim()).unwrap_or("");
+    if host.is_empty() || host == "play.example.com" || user.is_empty() {
+        bail!(
+            "请先选择 2. 编辑配置 填写服务器地址和机器人用户名（配置文件：{}）",
+            cfg_path.display()
+        );
+    }
+
+    let path = std::path::PathBuf::from(control_socket_path());
+    {
+        let _guard = crate::config::try_control_lock(&path, "daemon")
+            .map_err(|e| anyhow!("已有后台正在运行或控制端点无法使用：{e}"))?;
+        if path.try_exists()? {
+            if let Ok(info) = read_windows_control_info() {
+                match info.request("status") {
+                    Ok(_) => return Ok(()),
+                    Err(err) if err.downcast_ref::<io::Error>().map(io::Error::kind)
+                        == Some(io::ErrorKind::ConnectionRefused) => {}
+                    Err(err) => bail!("当前控制端点仍在使用，无法确认后台状态：{err}"),
+                }
+            }
+            // The daemon atomically replaces stale metadata once it is ready.
+        }
+    }
+    let log_path = crate::config::default_log_file();
+    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let log_out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let log_err = log_out.try_clone()?;
+
+    #[cfg(windows)]
+    {
+        // Redirecting the daemon's stdio does not close inherited copies of
+        // the desktop CLI's pipes. Those copies keep the parent waiting for
+        // EOF until the daemon exits, even after a successful start.
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            // SAFETY: borrowed process standard handles, never closed here.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+    }
+
+    let exe = env::current_exe()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon")
+        .env("MCBOT_CONFIG_FILE", &cfg_path)
+        .env("MCBOT_CONTROL_SOCKET", &path)
+        .env("MCBOT_STATUS_FILE", status_file_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            // A login rejection can complete before our first control poll.
+            let snapshot = read_status();
+            if status.success() && snapshot["processPid"] == child.id()
+                && snapshot["status"] == "stopped" && snapshot["haltedOnKick"] == true
+            {
+                return Ok(());
+            }
+            bail!("后台进程意外退出（{status}），请检查配置和日志：{}", log_path.display());
+        }
+        if let Ok(info) = read_windows_control_info() {
+            if info.pid == child.id() && info.request("status").is_ok() {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // This is the handle returned by spawn, never a PID read from the endpoint.
+    child.kill()?;
+    child.wait()?;
+    bail!("等待后台就绪超时，启动已取消。请检查日志：{}", log_path.display())
+}
+
+#[cfg(not(unix))]
+fn run_systemctl(action: &str) -> Result<()> {
+    let path = std::path::PathBuf::from(control_socket_path());
+    let _operation = crate::config::try_control_lock(&path, "operation")
+        .map_err(|e| anyhow!("正在执行其他启停操作或控制目录不可用：{e}"))?;
+    match action {
+        "start" => start_windows_daemon(),
+        "stop" => stop_windows_daemon(),
+        "restart" => {
+            stop_windows_daemon()?;
+            start_windows_daemon()
+        }
+        other => bail!("不支持的操作：{}", other),
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_control_tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    #[test]
+    fn reject_invalid_control_metadata() {
+        let mut data = json!({"host":"127.0.0.1","port":21000,"pid":10,"token":"0".repeat(32)});
+        assert!(WindowsControl::parse(&data.to_string()).is_ok());
+        for (key, invalid) in [
+            ("port", json!(65536)), ("port", json!(0)), ("host", json!("192.0.2.1")),
+            ("pid", json!(0)), ("token", json!("")), ("token", json!("X".repeat(32))),
+        ] {
+            let saved = data[key].take();
+            data[key] = invalid;
+            assert!(WindowsControl::parse(&data.to_string()).is_err());
+            data[key] = saved;
+        }
+    }
+
+    #[test]
+    fn ready_requires_matching_process_and_ack() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let info = WindowsControl {
+            host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(),
+            token: "0".repeat(32), pid: 17,
+        };
+        let server = std::thread::spawn(move || {
+            for (pid, ok) in [(17, true), (42, true), (17, false)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                io::BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = json!({"id":req["id"],"op":req["op"],"ok":ok,"status":{"processPid":pid}});
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        assert!(info.request("status").is_ok());
+        assert!(info.request("status").is_err());
+        assert!(info.request("status").is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn lifetime_lock_releases_without_removing_the_file() {
+        use crate::config::try_control_lock;
+        let dir = env::temp_dir().join(format!("mcbot-lock-test-{}", rand::random::<u64>()));
+        let path = dir.join("control.json");
+        let lock = try_control_lock(&path, "daemon").unwrap();
+        assert!(try_control_lock(&path, "daemon").is_err());
+        drop(lock);
+        drop(try_control_lock(&path, "daemon").unwrap());
+        fs::remove_file(dir.join("control.json.daemon.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[cfg(not(unix))]
+fn config_admin_request(request: &Value) -> Result<Value> {
+    let cfg_path = ensure_windows_config_exists()?;
+    let exe = env::current_exe()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("config-admin")
+        .env("MCBOT_CONFIG_FILE", &cfg_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         writeln!(stdin, "{}", request)?;
     }
@@ -636,6 +1130,9 @@ fn prompt_secret(question: &str) -> Result<Option<String>> {
     let res = (|| -> Result<Option<String>> {
         loop {
             if let Event::Key(k) = event::read()? {
+                if k.kind != KeyEventKind::Press {
+                    continue;
+                }
                 match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(None);
@@ -814,15 +1311,31 @@ fn edit_config_menu() -> Result<()> {
                 }
             }
             config_admin_request(&req)?;
-            println!("配置已保存，正在重启服务...");
-            if let Err(e) = run_systemctl("restart") {
-                eprintln!(
-                    "[mcbot] 配置已保存，但服务重启失败：{}\n请执行 sudo systemctl restart {}",
-                    e,
-                    service_name()
-                );
-            } else {
-                println!("服务已重启。");
+            #[cfg(unix)]
+            {
+                println!("配置已保存，正在重启服务...");
+                if let Err(e) = run_systemctl("restart") {
+                    eprintln!(
+                        "[mcbot] 配置已保存，但服务重启失败：{}\n请执行 sudo systemctl restart {}",
+                        e,
+                        service_name()
+                    );
+                } else {
+                    println!("服务已重启。");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if is_windows_daemon_alive() {
+                    println!("配置已保存，正在重启后台进程...");
+                    if let Err(e) = run_systemctl("restart") {
+                        eprintln!("[mcbot] 配置已保存，但重启失败：{}", e);
+                    } else {
+                        println!("后台进程已重启。");
+                    }
+                } else {
+                    println!("{}", paint("32", "配置已保存！可在主菜单选择 4. 启动服务 运行机器人。"));
+                }
             }
             return Ok(());
         }
@@ -1996,15 +2509,31 @@ async fn ai_menu() -> Result<()> {
                     }
                 }
                 config_admin_request(&req)?;
-                println!("AI 配置已保存，正在重启服务...");
-                if let Err(e) = run_systemctl("restart") {
-                    eprintln!(
-                        "[mcbot] 配置已保存，但服务重启失败：{}\n请执行 sudo systemctl restart {}",
-                        e,
-                        service_name()
-                    );
-                } else {
-                    println!("服务已重启。");
+                #[cfg(unix)]
+                {
+                    println!("AI 配置已保存，正在重启服务...");
+                    if let Err(e) = run_systemctl("restart") {
+                        eprintln!(
+                            "[mcbot] 配置已保存，但服务重启失败：{}\n请执行 sudo systemctl restart {}",
+                            e,
+                            service_name()
+                        );
+                    } else {
+                        println!("服务已重启。");
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if is_windows_daemon_alive() {
+                        println!("AI 配置已保存，正在重启后台进程...");
+                        if let Err(e) = run_systemctl("restart") {
+                            eprintln!("[mcbot] 配置已保存，但重启失败：{}", e);
+                        } else {
+                            println!("后台进程已重启。");
+                        }
+                    } else {
+                        println!("{}", paint("32", "AI 配置已保存！可在主菜单选择 4. 启动服务 运行机器人。"));
+                    }
                 }
                 return Ok(());
             }
@@ -2212,6 +2741,7 @@ async fn fetch_latest_release_tag() -> Result<String> {
     bail!("无法从 GitHub 获取最新 Release 版本")
 }
 
+#[cfg(unix)]
 async fn update_menu() -> Result<()> {
     println!("当前版本：{}", paint("33", APP_VERSION));
     println!("正在检查 GitHub 最新版本...");
@@ -2279,6 +2809,34 @@ async fn update_menu() -> Result<()> {
     std::process::exit(0);
 }
 
+#[cfg(not(unix))]
+async fn update_menu() -> Result<()> {
+    println!("当前版本：{}", paint("33", APP_VERSION));
+    println!("正在检查 GitHub 最新版本...");
+    match fetch_latest_release_tag().await {
+        Ok(tag) => {
+            if compare_semver(APP_VERSION, &tag) != std::cmp::Ordering::Less {
+                println!("{}", paint("32", &format!("当前已是最新版本（{}）。", tag)));
+            } else {
+                println!("发现新版本：{}（当前 {}）", paint("32", &tag), APP_VERSION);
+            }
+            println!(
+                "Windows 便携版下载地址：https://github.com/{}/releases/tag/{}",
+                github_repo(),
+                tag
+            );
+            println!("下载 minecraft-bot-windows-amd64.zip 后解压覆盖 mcbot.exe 即可（保留 minecraft-bot.env 与 data 目录）。");
+        }
+        Err(e) => {
+            println!("{}", paint("33", &format!("检查最新版本失败：{}", e)));
+            println!("可手动访问：https://github.com/{}/releases", github_repo());
+        }
+    }
+    let _ = prompt_line("按回车返回主菜单...")?;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn uninstall_menu() -> Result<()> {
     let Some(confirm) =
         prompt_line("卸载将停止服务并删除程序、配置、状态和缓存。输入 UNINSTALL 确认：")?
@@ -2302,12 +2860,94 @@ fn uninstall_menu() -> Result<()> {
     std::process::exit(0);
 }
 
+#[cfg(not(unix))]
+fn uninstall_menu() -> Result<()> {
+    let Some(confirm) =
+        prompt_line("将停止后台机器人并清理本地配置与运行数据（minecraft-bot.env 与 data/）。输入 UNINSTALL 确认：")?
+    else {
+        println!("已取消。");
+        return Ok(());
+    };
+    if confirm != "UNINSTALL" {
+        println!("已取消。");
+        return Ok(());
+    }
+    run_systemctl("stop")?;
+    let cfg_path = crate::config::resolve_config_file();
+    let data_dir = default_data_dir();
+    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_dir_all(&data_dir);
+    println!("{}", paint("32", "已停止后台进程并清理配置与数据。直接删除本目录即可完成卸载。"));
+    Ok(())
+}
+
+#[cfg(unix)]
 fn follow_logs() -> Result<()> {
     let svc = service_name();
     let _ = Command::new("journalctl")
         .args(["-u", &svc, "-f", "--no-pager"])
         .status()?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn follow_logs() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let log_path = crate::config::default_log_file();
+    if !log_path.exists() {
+        println!("暂无日志文件（{}），请先启动服务。", log_path.display());
+        let _ = prompt_line("按回车返回主菜单...")?;
+        return Ok(());
+    }
+    println!("正在实时查看日志：{}（按 q 或 Ctrl+C 返回）\n", log_path.display());
+    let raw = fs::read_to_string(&log_path).unwrap_or_default();
+    let tail: Vec<&str> = raw.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+    for line in tail {
+        println!("{}", line);
+    }
+    let mut pos = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    if !io::stdin().is_terminal() {
+        return Ok(());
+    }
+    terminal::enable_raw_mode()?;
+    let res = (|| -> Result<()> {
+        loop {
+            if let Ok(meta) = fs::metadata(&log_path) {
+                if meta.len() < pos {
+                    pos = 0;
+                }
+                if meta.len() > pos {
+                    if let Ok(mut f) = fs::File::open(&log_path) {
+                        if f.seek(SeekFrom::Start(pos)).is_ok() {
+                            let mut buf = String::new();
+                            if f.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                                pos += buf.len() as u64;
+                                print!("{}", buf.replace('\n', "\r\n"));
+                                let _ = io::stdout().flush();
+                            }
+                        }
+                    }
+                }
+            }
+            if event::poll(Duration::from_millis(250))? {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if k.code == KeyCode::Char('q')
+                        || k.code == KeyCode::Char('Q')
+                        || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = terminal::disable_raw_mode();
+    println!();
+    res
 }
 
 fn print_main_header() -> String {
@@ -2333,6 +2973,11 @@ fn print_main_header() -> String {
 }
 
 async fn main_menu() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = crossterm::execute!(io::stdout(), crossterm::style::ResetColor);
+        let _ = ensure_windows_config_exists();
+    }
     loop {
         let active = print_main_header();
         let is_running = active == "active";
@@ -2387,11 +3032,22 @@ fn print_help() {
     println!("  mcbot command <指令>   发送 Minecraft 指令（如 mcbot command list）");
     println!("  mcbot chat             进入持续交互聊天/指令控制台");
     println!("  mcbot ai               直接进入 AI 设置菜单");
-    println!("  mcbot start|stop|restart  控制 systemd 服务");
-    println!("  mcbot logs             实时跟踪 journalctl 服务日志");
-    println!("  mcbot update           检查 GitHub 最新 Release 并原地更新");
-    println!("  mcbot version          查看当前安装版本");
-    println!("  mcbot daemon           前台运行机器人守护进程（systemd 入口）");
+    #[cfg(unix)]
+    {
+        println!("  mcbot start|stop|restart  控制 systemd 服务");
+        println!("  mcbot logs             实时跟踪 journalctl 服务日志");
+        println!("  mcbot update           检查 GitHub 最新 Release 并原地更新");
+        println!("  mcbot version          查看当前安装版本");
+        println!("  mcbot daemon           前台运行机器人守护进程（systemd 入口）");
+    }
+    #[cfg(not(unix))]
+    {
+        println!("  mcbot start|stop|restart  控制本地后台机器人进程");
+        println!("  mcbot logs             实时查看本地运行日志（data/mcbot.log）");
+        println!("  mcbot update           检查 GitHub 最新 Release 版本");
+        println!("  mcbot version          查看当前版本");
+        println!("  mcbot daemon           前台运行机器人守护进程");
+    }
     println!("  mcbot config-admin     受控配置管理 JSON stdin/stdout 入口");
 }
 

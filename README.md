@@ -1,4 +1,15 @@
-# Debian Minecraft 挂机机器人 (Rust v2)
+# MCBot Minecraft 挂机机器人
+
+## Windows x64
+
+从 [GitHub Releases](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest) 下载一个文件即可。两个版本共用同一套 WinUI 3 界面和 Rust 后端。
+
+- [MCBot_lite.exe](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest/download/MCBot_lite.exe) 复用本机运行库，缺少组件时从微软下载并校验。
+- [MCBot.exe](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest/download/MCBot.exe) 内置 .NET 和 Windows App Runtime，适合无法联网安装运行库的环境。
+
+首次使用按向导填写服务器地址和机器人 ID。参见 [Windows 源码与构建说明](desktop/README.md)。
+
+## Debian Linux
 
 基于纯 Rust 静态单二进制 `mcbot` 构建的 Debian `systemd` 后台挂机机器人。进程独立于 SSH 会话运行，零 Node.js / npm 运行时依赖，支持断线指数退避重连、开机自启、纯终端交互面板 `mcbot`、Matrix 反作弊友好挂机模式，以及内置 **AI 私信自动回复** 与 **中文 Minecraft Wiki (`zh.minecraft.wiki`) 实时检索**。
 

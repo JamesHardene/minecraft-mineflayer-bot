@@ -14,6 +14,7 @@ use crate::mc::protocol::{
     LOGIN_S2C_ENCRYPTION_BEGIN, LOGIN_S2C_PLUGIN_REQUEST, LOGIN_S2C_SUCCESS, MAX_PROTOCOL,
     MIN_PROTOCOL, SUPPORTED_RANGE_LABEL,
 };
+use crate::mc::srv::Endpoint;
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use serde::Serialize;
@@ -38,6 +39,7 @@ pub struct PacketDebugEntry {
 pub struct PlayerEntry {
     pub username: String,
     pub latency_ms: Option<i32>,
+    pub listed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,7 @@ pub enum McEvent {
         uuid: String,
         protocol: i32,
         world: Option<String>,
+        max_players: Option<u32>,
     },
     Spawn {
         x: f64,
@@ -164,11 +167,11 @@ impl DebugRing {
 }
 
 /// Perform a Minecraft Server List Ping (SLP) to auto-detect the server's protocol version.
-pub async fn probe_server_protocol(host: &str, port: u16) -> Result<(i32, String)> {
-    let addr = format!("{}:{}", host, port);
-    let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+async fn probe_server_protocol(host: &str, port: u16, target: &Endpoint) -> Result<(i32, String)> {
+    let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(target.address()))
         .await
-        .map_err(|_| anyhow!("连接服务器超时（状态探测）：{}", addr))??;
+        .map_err(|_| anyhow!("连接服务器超时（状态探测）：{}:{}", target.host, target.port))?
+        .map_err(|e| anyhow!("状态探测无法连接 {}:{}：{e}", target.host, target.port))?;
     let _ = stream.set_nodelay(true);
 
     // Handshake (id=0x00, protocol=775, host, port, next_state=1 Status)
@@ -274,20 +277,31 @@ fn build_command_packet(spec: &ProtocolSpec, command: &str) -> Vec<u8> {
 pub async fn run_session(
     opts: ConnectOptions,
     event_tx: mpsc::Sender<McEvent>,
+    cmd_rx: mpsc::Receiver<McCommand>,
+) -> Result<bool> {
+    // Resolve once so automatic version detection and login use the same SRV target.
+    let target = Endpoint::resolve(&opts.host, opts.port).await;
+    run_session_at(opts, event_tx, cmd_rx, target).await
+}
+
+async fn run_session_at(
+    opts: ConnectOptions,
+    event_tx: mpsc::Sender<McEvent>,
     mut cmd_rx: mpsc::Receiver<McCommand>,
+    target: Endpoint,
 ) -> Result<bool> {
     let protocol = if opts.version.eq_ignore_ascii_case("auto") {
-        let (p, _) = probe_server_protocol(&opts.host, opts.port).await?;
+        let (p, _) = probe_server_protocol(&opts.host, opts.port, &target).await?;
         p
     } else {
         resolve_protocol_version(&opts.version).map_err(|e| anyhow!(e))?
     };
     let spec = protocol_spec(protocol).map_err(|e| anyhow!(e))?;
 
-    let addr = format!("{}:{}", opts.host, opts.port);
-    let mut stream = timeout(Duration::from_secs(15), TcpStream::connect(&addr))
+    let mut stream = timeout(Duration::from_secs(15), TcpStream::connect(target.address()))
         .await
-        .map_err(|_| anyhow!("连接服务器超时：{}", addr))??;
+        .map_err(|_| anyhow!("连接服务器超时：{}:{}", target.host, target.port))?
+        .map_err(|e| anyhow!("无法连接 {}:{}：{e}", target.host, target.port))?;
     let _ = stream.set_nodelay(true);
 
     let mut compression: Option<i32> = None;
@@ -578,10 +592,10 @@ pub async fn run_session(
                             write_raw_packet(&mut stream, &resp.into_bytes(), compression).await?;
                             debug_ring.record("C->S", state, "pong", format!("id={}", id), &event_tx);
                         } else if pkt_id == s2c.login {
-                            let world = parse_play_login_world(&body).ok();
-                            if let Some(ref w) = world {
-                                world_name = Some(w.clone());
-                            }
+                            let max_players = parse_play_login(&body).ok().and_then(|(world, limit)| {
+                                world_name = Some(world);
+                                limit
+                            });
                             _server_held_slot = 0;
                             player_loaded_sent = false;
                             debug_ring.record("S->C", state, "login", format!("world={:?}", world_name), &event_tx);
@@ -590,6 +604,7 @@ pub async fn run_session(
                                 uuid: bot_uuid.to_string(),
                                 protocol,
                                 world: world_name.clone(),
+                                max_players,
                             }).await;
                         } else if pkt_id == s2c.respawn {
                             player_loaded_sent = false;
@@ -806,6 +821,7 @@ async fn emit_players(
 ) {
     let mut names: Vec<String> = players
         .values()
+        .filter(|p| !cfg!(windows) || p.listed)
         .map(|p| p.username.clone())
         .filter(|n| !n.is_empty())
         .collect();
@@ -842,7 +858,7 @@ fn parse_json_or_raw_reason(raw: &str) -> String {
     strip_mc_formatting(trimmed).to_string()
 }
 
-fn parse_play_login_world(body: &[u8]) -> Result<String> {
+fn parse_play_login(body: &[u8]) -> Result<(String, Option<u32>)> {
     let mut r = PacketReader::new(body);
     let _entity_id = r.read_i32()?;
     let _is_hardcore = r.read_bool()?;
@@ -850,7 +866,7 @@ fn parse_play_login_world(body: &[u8]) -> Result<String> {
     for _ in 0..world_count.clamp(0, 1024) {
         let _ = r.read_string()?;
     }
-    let _max_players = r.read_varint()?;
+    let max_players = r.read_varint()?;
     let _view_distance = r.read_varint()?;
     let _sim_distance = r.read_varint()?;
     let _reduced_debug = r.read_bool()?;
@@ -859,7 +875,7 @@ fn parse_play_login_world(body: &[u8]) -> Result<String> {
     // SpawnInfo starts here: dimension (varint), name (string)
     let _dimension = r.read_varint()?;
     let world = r.read_string()?;
-    Ok(world)
+    Ok((world, (max_players > 0).then_some(max_players as u32)))
 }
 
 fn parse_spawn_info_world(body: &[u8]) -> Result<String> {
@@ -1038,6 +1054,7 @@ fn parse_player_info(body: &[u8], players: &mut HashMap<Uuid, PlayerEntry>) -> R
             let entry = players.entry(uuid).or_insert_with(|| PlayerEntry {
                 username: name.clone(),
                 latency_ms: None,
+                listed: false,
             });
             entry.username = name;
         }
@@ -1055,8 +1072,10 @@ fn parse_player_info(body: &[u8], players: &mut HashMap<Uuid, PlayerEntry>) -> R
             let _ = r.read_varint()?;
         }
         if (actions & 0x08) != 0 {
-            // update_listed (bool / varint 0|1; both are 1 byte on wire for 0/1)
-            let _ = r.read_varint()?;
+            let listed = r.read_bool()?;
+            if let Some(entry) = players.get_mut(&uuid) {
+                entry.listed = listed;
+            }
         }
         if (actions & 0x10) != 0 {
             // update_latency
@@ -1089,4 +1108,92 @@ fn parse_player_info(body: &[u8], players: &mut HashMap<Uuid, PlayerEntry>) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod srv_tests {
+    use super::*;
+
+    #[test]
+    fn login_reports_player_limit_and_world() -> Result<()> {
+        for limit in [0, 20, 250] {
+            let mut packet = PacketWriter::with_id(0);
+            packet.write_i32(123);
+            packet.write_bool(false);
+            packet.write_varint(1);
+            packet.write_string("minecraft:overworld");
+            for value in [limit, 12, 8, 0, 1, 0, 0] { packet.write_varint(value); }
+            packet.write_string("minecraft:overworld");
+            let (world, max) = parse_play_login(&packet.into_bytes()[1..])?;
+            assert_eq!(world, "minecraft:overworld");
+            assert_eq!(max, (limit > 0).then_some(limit as u32));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn listed_players_and_bot_latency() -> Result<()> {
+        let bot = Uuid::nil();
+        let mut packet = PacketWriter::with_id(0x19);
+        packet.write_varint(2);
+        for (id, name, listed) in [(bot, "Bot", true), (Uuid::from_u128(1), "Hidden", false)] {
+            packet.write_uuid(id);
+            packet.write_string(name);
+            packet.write_varint(0);
+            packet.write_bool(listed);
+            packet.write_varint(52);
+        }
+        let mut players = HashMap::new();
+        parse_player_info(&packet.into_bytes(), &mut players)?;
+        let (tx, mut rx) = mpsc::channel(1);
+        emit_players(&players, bot, "Bot", &tx).await;
+        assert!(matches!(rx.recv().await, Some(McEvent::PlayersUpdated {players, bot_latency_ms:Some(52)}) if players == ["Bot"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_probe_and_login_use_same_target_but_keep_virtual_host() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let target = Endpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr()?.port(),
+        };
+        let opts = ConnectOptions {
+            host: "virtual.invalid".into(),
+            port: 25565,
+            username: "TestBot".into(),
+            version: "auto".into(),
+            physics_enabled: false,
+            debug_packets: false,
+        };
+        let (events, _rx) = mpsc::channel(8);
+        let (_tx, commands) = mpsc::channel(8);
+        let server = async {
+            for state in [1, 2] {
+                let (mut peer, _) = listener.accept().await?;
+                let (id, body) = read_raw_packet(&mut peer, None).await?;
+                assert_eq!(id, 0);
+                let mut packet = PacketReader::new(&body);
+                assert_eq!(packet.read_varint()?, MAX_PROTOCOL);
+                assert_eq!(packet.read_string()?, "virtual.invalid");
+                assert_eq!(packet.read_u16()?, 25565);
+                assert_eq!(packet.read_varint()?, state);
+                let (id, _) = read_raw_packet(&mut peer, None).await?;
+                assert_eq!(id, 0);
+                if state == 1 {
+                    let mut reply = PacketWriter::with_id(0);
+                    reply.write_string(&serde_json::json!({"version":{"protocol":MAX_PROTOCOL}}).to_string());
+                    write_raw_packet(&mut peer, &reply.into_bytes(), None).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = run_session_at(opts, events, commands, target);
+        tokio::select! {
+            result = server => result,
+            result = client => bail!("client closed before login: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => bail!("local handshake timed out"),
+        }
+    }
 }

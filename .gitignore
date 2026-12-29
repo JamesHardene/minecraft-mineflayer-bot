@@ -1,5 +1,7 @@
 # Build outputs
 target/
+artifacts/
+test-results/
 dist/
 
 # Legacy Node.js artifacts

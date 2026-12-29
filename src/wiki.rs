@@ -632,7 +632,7 @@ fn encode_wiki_title_url(base_url: &str, title: &str) -> String {
     format!("{}/w/{}", base_url, encoded)
 }
 
-async fn fetch_single_term_page(
+pub(crate) async fn fetch_single_term_page(
     base_url: &str,
     term: &str,
     focus_keywords: &[String],

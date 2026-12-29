@@ -11,6 +11,11 @@ use std::env;
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("--desktop-protocol") => {
+            println!("mcbot-desktop-v1");
+            0
+        }
         Some("daemon") => match daemon::run_daemon().await {
             Ok(()) => 0,
             Err(e) => {

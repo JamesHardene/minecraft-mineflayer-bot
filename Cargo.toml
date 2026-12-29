@@ -27,6 +27,9 @@ uuid = { version = "1.12", features = ["v3", "serde"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_Dns", "Win32_Foundation"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

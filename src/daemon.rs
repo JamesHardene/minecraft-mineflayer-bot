@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::sleep;
 
-#[cfg(unix)]
 const CONTROL_LINE_LIMIT: usize = 8192;
 const AI_TOOL_CAPABILITY_TTL: Duration = Duration::from_secs(30 * 60);
 const AI_QUEUE_NOTICE_DELAY: Duration = Duration::from_millis(1000);
@@ -108,8 +107,14 @@ pub struct BotStatus {
     pub last_update_at: Option<String>,
     pub next_reconnect_at: Option<String>,
     pub reconnect_attempt: u32,
+    // The backoff counter includes the first login. Only count actual retries for WinUI.
+    #[cfg(windows)]
+    #[serde(default)]
+    pub reconnect_count: u32,
     pub latency_ms: Option<i32>,
     pub online_players: Option<usize>,
+    #[cfg(windows)]
+    pub max_players: Option<u32>,
     pub visible_players: Vec<String>,
     pub world: Option<String>,
     pub position: Option<PositionState>,
@@ -136,8 +141,12 @@ impl BotStatus {
             last_update_at: None,
             next_reconnect_at: None,
             reconnect_attempt: 0,
+            #[cfg(windows)]
+            reconnect_count: 0,
             latency_ms: None,
             online_players: None,
+            #[cfg(windows)]
+            max_players: None,
             visible_players: Vec::new(),
             world: None,
             position: None,
@@ -236,6 +245,8 @@ struct AiRuntimeState {
     tool_cap_cache: HashMap<String, CachedToolCapability>,
     queued_requests: usize,
     latencies: VecDeque<u64>,
+    successful_conversations: u64,
+    ttft_sum_ms: u64,
 }
 
 impl AiRuntimeState {
@@ -249,6 +260,8 @@ impl AiRuntimeState {
             tool_cap_cache: HashMap::new(),
             queued_requests: 0,
             latencies: VecDeque::new(),
+            successful_conversations: 0,
+            ttft_sum_ms: 0,
         }
     }
 
@@ -321,6 +334,7 @@ struct SharedDaemon {
     stopping: AtomicBool,
     halted_on_kick: AtomicBool,
     active_cmd_tx: RwLock<Option<mpsc::Sender<McCommand>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     event_broadcast: broadcast::Sender<Value>,
     ai_state: Mutex<AiRuntimeState>,
     ai_semaphore: Arc<Semaphore>,
@@ -331,7 +345,25 @@ struct SharedDaemon {
 impl SharedDaemon {
     async fn status_snapshot_json(&self) -> Value {
         let st = self.status.read().await.clone();
-        let val = serde_json::to_value(st).unwrap_or(Value::Null);
+        let mut val = serde_json::to_value(st).unwrap_or(Value::Null);
+        let (conversation_count, average_ttft_ms) = {
+            let ai = self.ai_state.lock().unwrap();
+            let average = (ai.successful_conversations > 0)
+                .then(|| ai.ttft_sum_ms / ai.successful_conversations);
+            (ai.successful_conversations, average)
+        };
+        if let Value::Object(fields) = &mut val {
+            #[cfg(windows)]
+            {
+                fields.insert("autoReconnect".into(), json!(self.cfg.auto_reconnect));
+                fields.insert("stopOnKick".into(), json!(self.cfg.stop_on_kick));
+                fields.insert("haltedOnKick".into(), json!(self.halted_on_kick.load(Ordering::Acquire)));
+            }
+            fields.insert("aiMetrics".into(), json!({
+                "conversationCount": conversation_count,
+                "averageTtftMs": average_ttft_ms
+            }));
+        }
         self.redactor.redact_value(&val)
     }
 
@@ -345,10 +377,8 @@ impl SharedDaemon {
             return;
         }
 
-        let mut st = self.status.write().await;
-        st.last_update_at = Some(now_iso());
-        let val = self.redactor.redact_value(&serde_json::to_value(&*st).unwrap_or(Value::Null));
-        drop(st);
+        self.status.write().await.last_update_at = Some(now_iso());
+        let val = self.status_snapshot_json().await;
 
         let path = &self.cfg.status_file;
         let tmp_path = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -421,7 +451,21 @@ impl SharedDaemon {
             .await
     }
 
-    #[cfg(unix)]
+    async fn trigger_shutdown(&self) {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut st = self.status.write().await;
+            st.status = "stopping".into();
+        }
+        self.flush_status(true).await;
+        if let Some(ref tx) = *self.active_cmd_tx.read().await {
+            let _ = tx.try_send(McCommand::Disconnect);
+        }
+        let _ = self.shutdown_tx.send(true);
+    }
+
     async fn send_mc_command(&self, command: String) -> Result<()> {
         let st = self.status.read().await;
         if st.status != "online" {
@@ -1431,6 +1475,12 @@ async fn request_ai_reply(
     if ai_res.reply.is_empty() {
         return Err(("AI API returned empty content".into(), false));
     }
+    {
+        let mut state = shared.ai_state.lock().unwrap();
+        state.successful_conversations = state.successful_conversations.saturating_add(1);
+        state.ttft_sum_ms = state.ttft_sum_ms.saturating_add(ai_res.ttft_ms);
+    }
+    shared.mark_dirty();
 
     if use_context {
         let mut next_hist = history;
@@ -1809,12 +1859,128 @@ async fn run_control_server(shared: Arc<SharedDaemon>) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-async fn run_control_server(_shared: Arc<SharedDaemon>) -> Result<()> {
-    futures_util::future::pending::<()>().await;
+async fn open_windows_control(shared: &SharedDaemon) -> Result<(tokio::net::TcpListener, String)> {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mut token_bytes = [0u8; 16];
+    rand::thread_rng().fill(&mut token_bytes);
+    let token: String = token_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+
+    let info_path = &shared.cfg.control_socket;
+    if let Some(parent) = info_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(parent);
+    }
+    let info_body = serde_json::to_string_pretty(&json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "token": token,
+        "pid": std::process::id()
+    }))?;
+    let tmp_path = info_path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp_path, format!("{}\n", info_body).as_bytes())?;
+    fs::rename(&tmp_path, info_path)?;
+
+    log_json(
+        &shared.redactor,
+        "info",
+        "control tcp server listening",
+        json!({ "port": port, "controlFile": info_path.display().to_string() }),
+    );
+
+    Ok((listener, token))
+}
+
+#[cfg(not(unix))]
+async fn run_control_server(
+    shared: Arc<SharedDaemon>,
+    (listener, token): (tokio::net::TcpListener, String),
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let expected_token = Arc::new(token);
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                if shared.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                log_json(
+                    &shared.redactor,
+                    "warn",
+                    "control tcp accept error",
+                    json!({ "error": e.to_string() }),
+                );
+                sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+
+        let shared_c = Arc::clone(&shared);
+        let tok_c = Arc::clone(&expected_token);
+        tokio::spawn(async move {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut rx = shared_c.event_broadcast.subscribe();
+            let mut subscribed = false;
+            let mut authed = false;
+            let mut line = String::new();
+
+            loop {
+                line.clear();
+                tokio::select! {
+                    read_res = reader.read_line(&mut line) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if line.len() > CONTROL_LINE_LIMIT {
+                                    let resp = json!({ "id": null, "ok": false, "error": "control request is too large" });
+                                    let _ = write_half.write_all(format!("{}\n", resp).as_bytes()).await;
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let resp = match serde_json::from_str::<Value>(trimmed) {
+                                    Ok(req) => {
+                                        let provided = req.get("token").and_then(Value::as_str).unwrap_or("");
+                                        if !authed && provided != tok_c.as_str() {
+                                            let id = req.get("id").cloned().unwrap_or(Value::Null);
+                                            json!({ "id": id, "ok": false, "error": "unauthorized control token" })
+                                        } else {
+                                            authed = true;
+                                            handle_control_request(&shared_c, &req, &mut subscribed).await
+                                        }
+                                    }
+                                    Err(e) => json!({ "id": null, "ok": false, "error": format!("invalid JSON request: {}", e) }),
+                                };
+                                let redacted = shared_c.redactor.redact_value(&resp);
+                                if write_half.write_all(format!("{}\n", redacted).as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    evt = rx.recv(), if subscribed && authed => {
+                        match evt {
+                            Ok(payload) => {
+                                if write_half.write_all(format!("{}\n", payload).as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
     Ok(())
 }
 
-#[cfg(unix)]
 fn validate_control_text(cfg: &BotConfig, value: Option<&str>) -> Result<String> {
     let text = value.ok_or_else(|| anyhow!("text is required"))?;
     if text.is_empty() {
@@ -1835,7 +2001,6 @@ fn validate_control_text(cfg: &BotConfig, value: Option<&str>) -> Result<String>
     Ok(text.to_string())
 }
 
-#[cfg(unix)]
 async fn handle_control_request(
     shared: &Arc<SharedDaemon>,
     req: &Value,
@@ -1914,6 +2079,14 @@ async fn handle_control_request(
             );
             json!({ "id": id, "ok": true, "op": "clear_ai_history", "cleared": cleared })
         }
+        "shutdown" => {
+            let shared_s = Arc::clone(shared);
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(50)).await;
+                shared_s.trigger_shutdown().await;
+            });
+            json!({ "id": id, "ok": true, "op": "shutdown" })
+        }
         other => json!({
             "id": id,
             "ok": false,
@@ -1923,9 +2096,18 @@ async fn handle_control_request(
 }
 
 pub async fn run_daemon() -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let cfg_path = crate::config::resolve_config_file();
+        crate::config::load_env_file_defaults(&cfg_path)?;
+    }
     let cfg = BotConfig::from_env()?;
+    #[cfg(not(unix))]
+    let _instance = crate::config::try_control_lock(&cfg.control_socket, "daemon")
+        .map_err(|e| anyhow!("后台已运行或无法锁定控制端点：{e}"))?;
     let redactor = Redactor::from_config(&cfg);
     let (event_tx, _) = broadcast::channel::<Value>(256);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let ai_max_concurrent = cfg.ai_max_concurrent.max(1);
     let ai_chat_interval = global_ai_chat_interval(cfg.ai_chunk_delay_ms);
@@ -1939,6 +2121,7 @@ pub async fn run_daemon() -> Result<()> {
         stopping: AtomicBool::new(false),
         halted_on_kick: AtomicBool::new(false),
         active_cmd_tx: RwLock::new(None),
+        shutdown_tx,
         event_broadcast: event_tx,
         ai_state: Mutex::new(AiRuntimeState::new()),
         ai_semaphore: Arc::new(Semaphore::new(ai_max_concurrent)),
@@ -1946,6 +2129,9 @@ pub async fn run_daemon() -> Result<()> {
         bot_yaw_pitch: Mutex::new((0.0, 0.0)),
     });
 
+    // Never connect to Minecraft unless we have a usable local control endpoint.
+    #[cfg(not(unix))]
+    let endpoint = open_windows_control(&shared).await?;
     shared.flush_status(true).await;
 
     // Periodic status flusher (dirty-flag atomic write)
@@ -1967,13 +2153,24 @@ pub async fn run_daemon() -> Result<()> {
                 break;
             }
             shared_flush.flush_status(false).await;
+            #[cfg(not(unix))]
+            if shared_flush.event_broadcast.receiver_count() > 0 {
+                shared_flush.broadcast_event(json!({
+                    "event": "status",
+                    "status": shared_flush.status_snapshot_json().await
+                }));
+            }
         }
     });
 
-    // Control Unix socket server
+    // Control socket server
     let shared_ctrl = Arc::clone(&shared);
     tokio::spawn(async move {
-        if let Err(e) = run_control_server(Arc::clone(&shared_ctrl)).await {
+        #[cfg(unix)]
+        let server = run_control_server(Arc::clone(&shared_ctrl));
+        #[cfg(not(unix))]
+        let server = run_control_server(Arc::clone(&shared_ctrl), endpoint);
+        if let Err(e) = server.await {
             log_json(
                 &shared_ctrl.redactor,
                 "error",
@@ -1985,21 +2182,13 @@ pub async fn run_daemon() -> Result<()> {
 
     // Graceful shutdown listener
     let shared_sig = Arc::clone(&shared);
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         wait_shutdown_signal().await;
-        shared_sig.stopping.store(true, Ordering::Release);
-        {
-            let mut st = shared_sig.status.write().await;
-            st.status = "stopping".into();
-        }
-        shared_sig.flush_status(true).await;
-        if let Some(ref tx) = *shared_sig.active_cmd_tx.read().await {
-            let _ = tx.try_send(McCommand::Disconnect);
-        }
-        let _ = shutdown_tx.send(true);
+        shared_sig.trigger_shutdown().await;
     });
 
+    // Windows persists the final reason for the dashboard, even without a subscriber.
+    let halt_on_kick = shared.cfg.stop_on_kick || (cfg!(windows) && !shared.cfg.auto_reconnect);
     // Main connection + reconnect loop
     loop {
         if shared.stopping.load(Ordering::Acquire) {
@@ -2009,6 +2198,10 @@ pub async fn run_daemon() -> Result<()> {
         let attempt = {
             let mut st = shared.status.write().await;
             st.status = "connecting".into();
+            #[cfg(windows)]
+            if st.disconnected_at.is_some() {
+                st.reconnect_count = st.reconnect_count.saturating_add(1);
+            }
             st.next_reconnect_at = None;
             st.reconnect_attempt += 1;
             st.reconnect_attempt
@@ -2066,11 +2259,15 @@ pub async fn run_daemon() -> Result<()> {
                         };
                     };
                     match ev {
-                        McEvent::Login { username, uuid, protocol, world } => {
+                        McEvent::Login { username, uuid, protocol, world, max_players } => {
                             {
                                 let mut st = shared.status.write().await;
                                 st.bot_username = username.clone();
                                 st.bot_uuid = Some(uuid.clone());
+                                #[cfg(windows)]
+                                { st.max_players = max_players; }
+                                #[cfg(not(windows))]
+                                let _ = max_players;
                                 st.status = "logged_in".into();
                                 st.last_error = None;
                                 if world.is_some() {
@@ -2096,6 +2293,8 @@ pub async fn run_daemon() -> Result<()> {
                                 st.disconnected_at = None;
                                 st.next_reconnect_at = None;
                                 st.reconnect_attempt = 0;
+                                #[cfg(windows)]
+                                { st.reconnect_count = 0; }
                                 st.last_error = None;
                                 st.kicked_reason = None;
                                 if world.is_some() {
@@ -2198,7 +2397,10 @@ pub async fn run_daemon() -> Result<()> {
                         McEvent::PlayersUpdated { players, bot_latency_ms } => {
                             let mut st = shared.status.write().await;
                             st.online_players = Some(players.len());
-                            st.visible_players = players.into_iter().take(100).collect();
+                            #[cfg(windows)]
+                            { st.visible_players = players; }
+                            #[cfg(not(windows))]
+                            { st.visible_players = players.into_iter().take(100).collect(); }
                             if bot_latency_ms.is_some() {
                                 st.latency_ms = bot_latency_ms;
                             }
@@ -2216,6 +2418,7 @@ pub async fn run_daemon() -> Result<()> {
                                     "event": "message",
                                     "time": now_iso(),
                                     "text": clean,
+                                    "component": json_message.clone(),
                                     "position": position,
                                     "sender": sender,
                                     "verified": false
@@ -2232,8 +2435,13 @@ pub async fn run_daemon() -> Result<()> {
                             {
                                 let mut st = shared.status.write().await;
                                 st.status = "kicked".into();
+                                #[cfg(windows)]
+                                {
+                                    st.last_error = None;
+                                    st.disconnected_at = Some(now_iso());
+                                }
                                 st.kicked_reason = Some(clean_reason.clone());
-                                if shared.cfg.stop_on_kick {
+                                if halt_on_kick {
                                     shared.halted_on_kick.store(true, Ordering::Release);
                                     st.next_reconnect_at = None;
                                 }
@@ -2287,13 +2495,15 @@ pub async fn run_daemon() -> Result<()> {
 
         // Session ended cleanup
         let stop_after_kick =
-            kicked_this_session && shared.cfg.stop_on_kick && !shared.stopping.load(Ordering::Acquire);
+            kicked_this_session && halt_on_kick && !shared.stopping.load(Ordering::Acquire);
         {
             let mut st = shared.status.write().await;
             st.disconnected_at = Some(now_iso());
             st.connected_at = None;
             st.latency_ms = None;
             st.online_players = None;
+            #[cfg(windows)]
+            { st.max_players = None; }
             st.visible_players.clear();
             st.world = None;
             st.position = None;
@@ -2329,10 +2539,11 @@ pub async fn run_daemon() -> Result<()> {
             log_json(
                 &shared.redactor,
                 "warn",
-                "auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect",
+                if cfg!(windows) { "stopping daemon after kick; manual start required" }
+                else { "auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect" },
                 json!({}),
             );
-            // Keep process alive for inspection until SIGTERM/SIGINT
+            #[cfg(not(windows))]
             let _ = shutdown_rx.changed().await;
             break;
         }
@@ -2356,6 +2567,11 @@ pub async fn run_daemon() -> Result<()> {
             st.next_reconnect_at = Some(next_at);
         }
         shared.flush_status(true).await;
+        #[cfg(not(unix))]
+        shared.broadcast_event(json!({
+            "event": "status",
+            "status": shared.status_snapshot_json().await
+        }));
         log_json(
             &shared.redactor,
             "info",
@@ -2369,11 +2585,8 @@ pub async fn run_daemon() -> Result<()> {
         }
     }
 
-    // Cleanup control socket on exit
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(&shared.cfg.control_socket);
-    }
+    // Cleanup control endpoint on exit
+    let _ = fs::remove_file(&shared.cfg.control_socket);
     {
         let mut st = shared.status.write().await;
         st.status = "stopped".into();
@@ -2395,7 +2608,11 @@ async fn wait_shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        // A Windows GUI can launch the daemon without a console. Failure to
+        // install the console handler is not a request to stop the service.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
