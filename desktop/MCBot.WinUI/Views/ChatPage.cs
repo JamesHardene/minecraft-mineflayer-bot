@@ -234,8 +234,10 @@ public sealed partial class ChatPage : Page
         historySplit.DisplayMode=SplitViewDisplayMode.Overlay;
         void ArrangePane()
         {
-            historySplit.OpenPaneLength=Math.Min(historySplit.ActualWidth,Math.Max(344,Math.Min(448,historySplit.ActualWidth*.42)));
-            historyScroll.MaxHeight=Math.Max(48,historySplit.ActualHeight*.34);
+            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(344,Math.Min(448,historySplit.ActualWidth*.42)));
+            var maxHeight=Math.Max(48,historySplit.ActualHeight*.34);
+            if(Math.Abs(historySplit.OpenPaneLength-paneLength)>0.5)historySplit.OpenPaneLength=paneLength;
+            if(Math.Abs(historyScroll.MaxHeight-maxHeight)>0.5)historyScroll.MaxHeight=maxHeight;
         }
         historySplit.SizeChanged+=(_,_)=>ArrangePane();Loaded+=(_,_)=>ArrangePane();
         historySplit.PaneOpened+=(_,_)=>keyword.Focus(FocusState.Programmatic);

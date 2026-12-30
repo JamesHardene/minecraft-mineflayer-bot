@@ -51,6 +51,11 @@ public sealed partial class MainWindow
                 await VerifyNavigationLayoutAsync(directory,Check);
                 return;
             }
+            if(Environment.GetCommandLineArgs().Contains("--resize-memory-only"))
+            {
+                await VerifyResizeMemoryAsync(directory,Check);
+                return;
+            }
             if(Environment.GetCommandLineArgs().Contains("--layout-only"))
             {
                 await VerifyPageLayoutAsync(directory,Check);
@@ -160,6 +165,47 @@ public sealed partial class MainWindow
             Environment.ExitCode=failures==0?0:1;
             File.WriteAllText(Path.Combine(directory,"verification.json"),JsonSerializer.Serialize(new{method="In-process native WinUI tests and own-window PrintWindow snapshots. No external UI automation.",dpi=GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)),checks,untested=new[]{"Native keyboard and IME interaction","System animation-disabled setting","Other monitor DPI values","Visual motion comparison against Windows Settings","Offline GitHub request from the graphical button"}},new JsonSerializerOptions{WriteIndented=true}));
         }
+    }
+    private async Task VerifyResizeMemoryAsync(string directory,Action<string,bool,string?> check)
+    {
+        var scale=GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this))/96d;
+        using var process=System.Diagnostics.Process.GetCurrentProcess();
+        var samples=new List<object>();
+        var layouts=0;
+        void CountLayout(object sender,SizeChangedEventArgs args)=>layouts++;
+        AppWindow.Resize(new SizeInt32((int)(900*scale),(int)(800*scale)));
+        await Task.Delay(800);
+        process.Refresh();
+        var first=process.PrivateMemorySize64;
+        Nav.SizeChanged+=CountLayout;
+        const int cycles=1000;
+        try
+        {
+            for(var cycle=1;cycle<=cycles;cycle++)
+            {
+                var width=780+Math.Abs(125-cycle%250)*3;
+                AppWindow.Resize(new SizeInt32((int)(width*scale),(int)(800*scale)));
+                await Task.Delay(12);
+                if(cycle%100!=0)continue;
+                process.Refresh();
+                samples.Add(new{cycle,layouts,privateBytes=process.PrivateMemorySize64,workingSetBytes=process.WorkingSet64});
+            }
+            await Task.Delay(1200);
+        }
+        finally { Nav.SizeChanged-=CountLayout; }
+        process.Refresh();
+        var last=process.PrivateMemorySize64;
+        File.WriteAllText(Path.Combine(directory,"resize-memory.json"),JsonSerializer.Serialize(new
+        {
+            samples,layouts,firstPrivateBytes=first,lastPrivateBytes=last,deltaPrivateBytes=last-first
+        },new JsonSerializerOptions{WriteIndented=true}));
+        check("Live resizing coalesces intermediate layouts",layouts>10&&layouts<cycles*0.8,
+            $"layouts={layouts}, private delta={last-first:N0} bytes");
+        check("Content resumes automatic sizing and fills the final window",
+            double.IsNaN(Nav.Width)&&double.IsNaN(Nav.Height)&&
+            Math.Abs(Nav.ActualWidth-Root.ActualWidth)<1&&
+            Math.Abs(Nav.ActualHeight-Root.RowDefinitions[1].ActualHeight)<1,
+            $"content={Nav.ActualWidth}x{Nav.ActualHeight}, available={Root.ActualWidth}x{Root.RowDefinitions[1].ActualHeight}");
     }
     private async Task RecordDemoAsync(string directory)
     {

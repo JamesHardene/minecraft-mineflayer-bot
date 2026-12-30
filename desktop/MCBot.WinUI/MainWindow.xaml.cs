@@ -21,6 +21,9 @@ public sealed partial class MainWindow : Window
     };
     private readonly Dictionary<string,Page> pageInstances = new();
     private bool selecting;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer resizeTimer;
+    private const int ResizeIntervalMs=66;
+    private long lastResize;
     private readonly UISettings uiSettings = new();
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? settingsNoticeTimer;
     public string CurrentPage { get; private set; } = "主页";
@@ -44,11 +47,12 @@ public sealed partial class MainWindow : Window
         var height=Math.Min((int)(800*scale),(int)(area.Height*.9));
         AppWindow.MoveAndResize(new RectInt32(area.X+(area.Width-width)/2,area.Y+(area.Height-height)/2,width,height));
         Root.ActualThemeChanged+=(_,_)=>ApplyCaptionTheme();
-        Root.SizeChanged+=(_,_)=>
-        {
-            SearchBox.Width=Root.ActualWidth<720?180:340;
-            AppTitleBar.Subtitle=Root.ActualWidth<780?"":"Rust 后端";
-        };
+        resizeTimer=Root.DispatcherQueue.CreateTimer();
+        resizeTimer.Interval=TimeSpan.FromMilliseconds(ResizeIntervalMs);
+        resizeTimer.IsRepeating=true;
+        resizeTimer.Tick+=(_,_)=>RefreshResize();
+        Closed+=(_,_)=>resizeTimer.Stop();
+        Root.SizeChanged+=WindowLayoutChanged;
         ApplyCaptionTheme();
         AppWindow.Closing+=FlushBeforeClosing;
         App.Session.StoppedByServer+=reason=>
@@ -62,6 +66,53 @@ public sealed partial class MainWindow : Window
     }
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
+    private void WindowLayoutChanged(object sender,SizeChangedEventArgs args)
+    {
+        var width=args.NewSize.Width;
+        var searchWidth=width<720?180:340;
+        if(SearchBox.Width!=searchWidth)SearchBox.Width=searchWidth;
+        var subtitle=width<780?"":"Rust 后端";
+        if(AppTitleBar.Subtitle!=subtitle)AppTitleBar.Subtitle=subtitle;
+
+        // Keep the title bar live. Coalesce only bursts of small changes to
+        // avoid rebuilding the whole navigation tree for each drag event.
+        var now=Environment.TickCount64;
+        var elapsed=now-lastResize;
+        lastResize=now;
+        if(elapsed>ResizeIntervalMs||Math.Abs(width-args.PreviousSize.Width)>width*.15||
+           Math.Abs(args.NewSize.Height-args.PreviousSize.Height)>args.NewSize.Height*.15||
+           AppWindow.Presenter is not OverlappedPresenter {State:OverlappedPresenterState.Restored})
+        {
+            FinishResize();
+            return;
+        }
+        if(resizeTimer.IsRunning||Nav.ActualWidth<=0||Nav.ActualHeight<=0)return;
+        Nav.Width=Nav.ActualWidth;
+        Nav.Height=Nav.ActualHeight;
+        Nav.HorizontalAlignment=HorizontalAlignment.Left;
+        Nav.VerticalAlignment=VerticalAlignment.Top;
+        resizeTimer.Start();
+    }
+    private void RefreshResize()
+    {
+        if(Environment.TickCount64-lastResize>=ResizeIntervalMs)
+        {
+            FinishResize();
+            return;
+        }
+        var height=Root.RowDefinitions[1].ActualHeight;
+        if(Nav.Width!=Root.ActualWidth)Nav.Width=Root.ActualWidth;
+        if(Nav.Height!=height)Nav.Height=height;
+    }
+    private void FinishResize()
+    {
+        if(!resizeTimer.IsRunning)return;
+        resizeTimer.Stop();
+        Nav.ClearValue(FrameworkElement.WidthProperty);
+        Nav.ClearValue(FrameworkElement.HeightProperty);
+        Nav.ClearValue(FrameworkElement.HorizontalAlignmentProperty);
+        Nav.ClearValue(FrameworkElement.VerticalAlignmentProperty);
+    }
     private void ApplyCaptionTheme()
     {
         AppWindow.TitleBar.ButtonBackgroundColor=Colors.Transparent;

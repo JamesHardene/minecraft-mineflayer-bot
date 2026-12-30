@@ -38,6 +38,7 @@ public sealed partial class HomePage : Page
     private readonly Grid details;
     private Button? pending;
     private readonly TextBlock connectionState=Ui.Text("","CaptionTextBlockStyle",true);
+    private bool detailsCompact;
 
     public HomePage()
     {
@@ -103,7 +104,10 @@ public sealed partial class HomePage : Page
         Grid.SetColumn(rightCard,1);
         details.Children.Add(rightCard);
         details.SizeChanged+=(_,_)=>UpdateColumnLayout();
-        leftCard.SizeChanged+=(_,_)=>rightCard.MinHeight=leftCard.ActualHeight;
+        leftCard.SizeChanged+=(_,args)=>
+        {
+            if(rightCard.MinHeight!=args.NewSize.Height)rightCard.MinHeight=args.NewSize.Height;
+        };
         info.Children.Add(details);
         body.Children.Add(info);
         Content=Ui.Scroll(body);
@@ -203,6 +207,8 @@ public sealed partial class HomePage : Page
     private void UpdateColumnLayout()
     {
         var compact=details.ActualWidth<720;
+        if(compact==detailsCompact)return;
+        detailsCompact=compact;
         details.RowDefinitions[0].Height=GridLength.Auto;
         details.RowDefinitions[1].Height=compact?GridLength.Auto:new GridLength(0);
         details.RowSpacing=compact?16:0;
@@ -210,7 +216,6 @@ public sealed partial class HomePage : Page
         Grid.SetColumn(rightCard,compact?0:1);Grid.SetRow(rightCard,compact?1:0);
         Grid.SetColumnSpan(leftCard,compact?2:1);Grid.SetColumnSpan(rightCard,compact?2:1);
         leftCard.MinHeight=0;
-        rightCard.MinHeight=leftCard.ActualHeight;
     }
 
     private void Refresh()

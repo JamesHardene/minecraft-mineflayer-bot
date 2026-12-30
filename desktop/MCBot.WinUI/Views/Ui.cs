@@ -160,13 +160,21 @@ internal sealed class SettingRow : Grid
         SetColumn(Labels,labelColumn); Children.Add(Labels);
         SetColumn(editor,labelColumn+1); editor.VerticalAlignment=VerticalAlignment.Center;
         editor.HorizontalAlignment=HorizontalAlignment.Right; Children.Add(editor);
-        SizeChanged+=(_,_)=>UpdateLayoutMode();
+        SizeChanged+=(_,args)=>
+        {
+            if(args.NewSize.Width!=args.PreviousSize.Width)UpdateLayoutMode();
+        };
     }
 
     private void UpdateLayoutMode()
     {
         var containsToggle=Editor is ToggleSwitch || Editor is Panel panel&&panel.Children.OfType<ToggleSwitch>().Any();
-        IsCompact=!containsToggle&&(ActualWidth<360||((Editor is StackPanel or TextBox or NumberBox or ComboBox or PasswordBox or HyperlinkButton)&&ActualWidth<600));
+        var compact=!containsToggle&&(ActualWidth<360||((Editor is StackPanel or TextBox or NumberBox or ComboBox or PasswordBox or HyperlinkButton)&&ActualWidth<600));
+        var iconSpace=LeadingIcon==null?0:LeadingIcon.ActualWidth+ColumnSpacing;
+        var limit=Math.Min(editorMaxWidth,Math.Max(0,ActualWidth-Padding.Left-Padding.Right-iconSpace));
+        if(Editor.MaxWidth!=limit)Editor.MaxWidth=limit;
+        if(compact==IsCompact)return;
+        IsCompact=compact;
         RowDefinitions[0].Height=IsCompact?GridLength.Auto:new GridLength(1,GridUnitType.Star);
         RowDefinitions[1].Height=IsCompact?GridLength.Auto:new GridLength(0);
         RowSpacing=IsCompact?10:0;
@@ -175,8 +183,6 @@ internal sealed class SettingRow : Grid
         SetColumnSpan(Editor,IsCompact?2:1);
         SetColumnSpan(Labels,IsCompact?2:1);
         Editor.HorizontalAlignment=IsCompact?HorizontalAlignment.Left:HorizontalAlignment.Right;
-        var iconSpace=LeadingIcon==null?0:LeadingIcon.ActualWidth+ColumnSpacing;
-        Editor.MaxWidth=Math.Min(editorMaxWidth,Math.Max(0,ActualWidth-Padding.Left-Padding.Right-iconSpace));
     }
 }
 
