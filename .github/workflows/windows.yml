@@ -53,7 +53,7 @@ jobs:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
         run: |
-          $exe = Join-Path $PWD 'dist\MCBot-Release-x64\MCBot.exe'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\MCBot-Release-x64\MCBot.exe'
           if (!(Test-Path -LiteralPath $exe)) { throw "Windows executable not found: $exe" }
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
             throw 'Windows signing secrets are not configured.'
