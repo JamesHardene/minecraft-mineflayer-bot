@@ -2,10 +2,7 @@
 
 ## Windows x64
 
-从 [GitHub Releases](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest) 下载一个文件即可。两个版本共用同一套 WinUI 3 界面和 Rust 后端。
-
-- [MCBot_lite.exe](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest/download/MCBot_lite.exe) 复用本机运行库，缺少组件时从微软下载并校验。
-- [MCBot.exe](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest/download/MCBot.exe) 内置 .NET 和 Windows App Runtime，适合无法联网安装运行库的环境。
+从 [GitHub Releases](https://github.com/JamesHardene/minecraft-mineflayer-bot/releases/latest) 下载 `MCBot.exe` 即可。Windows 版本使用自包含运行库，不需要额外安装 .NET 或 Windows App Runtime。
 
 首次使用按向导填写服务器地址和机器人 ID。参见 [Windows 源码与构建说明](desktop/README.md)。
 

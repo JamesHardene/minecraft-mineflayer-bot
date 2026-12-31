@@ -12,11 +12,10 @@ public sealed partial class AboutPage : Page
         InitializeComponent();
         var body=Ui.PageBody("关于","MCBot 的项目、版本与应用信息。");
         var identity=new StackPanel{Orientation=Orientation.Horizontal,Spacing=20};
-        var logo=Ui.Card(new FluentServerIcon(40),new Thickness(0)); logo.Width=88;logo.Height=88;identity.Children.Add(logo);
         var title=Ui.Column(5);title.VerticalAlignment=VerticalAlignment.Center;
         title.Children.Add(Ui.Text("MCBot","TitleTextBlockStyle")); title.Children.Add(Ui.Text($"核心版本 {UpdateService.CurrentVersion} · WinUI 3","BodyTextBlockStyle",true));
         title.Children.Add(Ui.Text("Minecraft 机器人桌面管理程序","CaptionTextBlockStyle",true)); identity.Children.Add(title);
-        identity.Tag=new VerticalAlignmentGroup("关于页应用信息",[logo,title]); body.Children.Add(identity);
+        identity.Tag=new VerticalAlignmentGroup("关于页应用信息",[title]); body.Children.Add(identity);
         var project=Ui.Section("项目");
         var repo=new HyperlinkButton{Content=Ui.Text("JamesHardene / minecraft-mineflayer-bot"),NavigateUri=new Uri(UpdateService.Repository)};
         var author=new HyperlinkButton{Content="JamesHardene",NavigateUri=new Uri("https://github.com/JamesHardene")};

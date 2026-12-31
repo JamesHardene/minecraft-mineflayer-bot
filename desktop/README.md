@@ -11,15 +11,13 @@
 ```powershell
 Set-Location desktop
 cargo test --locked
-./build-winui.ps1 -Lite -Test
 ./build-winui.ps1 -Full
 ```
 
-两个单文件位于仓库的 `dist/MCBot-Release-x64/` 目录。
+完整版本位于仓库的 `dist/MCBot-Release-x64/` 目录。
 
 | 文件 | 运行库 |
 | --- | --- |
-| MCBot_lite.exe | 优先使用已安装的 .NET 10 和 Windows App Runtime 1.8。缺少时下载并验证 SHA-256，Windows App Runtime 安装可能受系统权限限制。 |
 | MCBot.exe | 随程序提供 .NET 和 Windows App Runtime。 |
 
 ## 聊天语言
@@ -29,7 +27,7 @@ cargo test --locked
 ## 代码与测试
 
 - [MCBot.WinUI](MCBot.WinUI) 包含桌面界面、配置、聊天、日志和更新检查。
-- [Launcher](Launcher) 负责压缩打包、解压验证和运行库检测。
+- [Launcher](Launcher) 负责压缩打包、解压完整性验证和启动。
 - [Rust 后端](../src) 与 Linux 共用。构建脚本先检查桌面协议标识，再将后端打包为 `backend/mcbot-core.exe`。
 - [MCBot.CoreTests](MCBot.CoreTests) 通过 `-Test` 运行，使用独立配置和本机回环服务。
 

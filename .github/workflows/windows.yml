@@ -40,11 +40,9 @@ jobs:
           global-json-file: desktop/global.json
       - name: Test Rust backend
         run: cargo test --locked
-      - name: Build lite executable and test desktop integration
-        run: ./build-winui.ps1 -Lite -Test
-      - name: Build self-contained executable
-        run: ./build-winui.ps1 -Full
-      - name: Upload both Windows executables
+      - name: Build full self-contained executable and test desktop integration
+        run: ./build-winui.ps1 -Full -Test
+      - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: MCBot-Windows-x64
@@ -52,4 +50,3 @@ jobs:
           compression-level: 0
           path: |
             dist/MCBot-Release-x64/MCBot.exe
-            dist/MCBot-Release-x64/MCBot_lite.exe

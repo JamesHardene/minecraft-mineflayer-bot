@@ -10,9 +10,13 @@ using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
 using Windows.UI.Text;
+using WinRT.Interop;
 
 namespace MCBot.Views;
 
@@ -197,7 +201,9 @@ public sealed partial class ChatPage : Page
         resultStatus.VerticalAlignment=VerticalAlignment.Center;
         bar.Children.Add(resultStatus);
         var reset=SmallAction("\uE777","重置搜索条件");Grid.SetColumn(reset,1);bar.Children.Add(reset);
-        var clear=SmallAction("\uE74D","清空历史");Grid.SetColumn(clear,2);bar.Children.Add(clear);
+        var export=SmallAction("\uE898","导出对话");Grid.SetColumn(export,2);bar.Children.Add(export);
+        var clear=SmallAction("\uE74D","清空历史");Grid.SetColumn(clear,3);bar.Children.Add(clear);
+        bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         Grid.SetRow(bar,2);historyPanel.Children.Add(bar);
         results.ItemTemplate=(DataTemplate)XamlReader.Load("""
             <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
@@ -243,7 +249,7 @@ public sealed partial class ChatPage : Page
         historySplit.PaneOpened+=(_,_)=>keyword.Focus(FocusState.Programmatic);
         historySplit.PaneClosed+=(_,_)=>{searchDelay.Stop();historyButton.Focus(FocusState.Programmatic);};
         closePane.Click+=(_,_)=>historySplit.IsPaneOpen=false;
-        reset.Click+=(_,_)=>ResetFilters();clear.Click+=async(_,_)=>await ClearHistoryAsync();
+        reset.Click+=(_,_)=>ResetFilters();export.Click+=async(_,_)=>await ExportHistoryAsync();clear.Click+=async(_,_)=>await ClearHistoryAsync();
         historyButton.Click+=(_,_)=>ShowHistory(true);
         returnLive.Click+=(_,_)=>ShowHistory(false);
         searchDelay.Tick+=(_,_)=>ApplyHistoryQuery();
@@ -516,6 +522,55 @@ public sealed partial class ChatPage : Page
     {
         resultStatus.Text=$"{historyResults.Count:N0} 条结果{(historyDirty?" · 重新搜索可刷新":"")}";
         ToolTipService.SetToolTip(resultStatus,historyHelp+(App.Session.History.FilePath is {} path?"\n"+path:""));
+    }
+    private async Task ExportHistoryAsync()
+    {
+        try
+        {
+            var rows=historyResults.ToArray();
+            if(rows.Length==0){ShowNotice("当前没有可导出的对话记录。",InfoBarSeverity.Informational);return;}
+            var picker=new FileSavePicker
+            {
+                SuggestedStartLocation=PickerLocationId.DocumentsLibrary,
+                SuggestedFileName=$"MCBot-对话-{DateTime.Now:yyyyMMdd-HHmmss}",
+                DefaultFileExtension=".txt"
+            };
+            picker.FileTypeChoices.Add("文本日志",new List<string>{".txt"});
+            picker.FileTypeChoices.Add("JSON 数据",new List<string>{".json"});
+            InitializeWithWindow.Initialize(picker,WindowNative.GetWindowHandle(App.Main));
+            var file=await picker.PickSaveFileAsync();
+            if(file==null)return;
+            if(string.Equals(file.FileType,".json",StringComparison.OrdinalIgnoreCase))
+            {
+                var json=System.Text.Json.JsonSerializer.Serialize(rows.Select(row=>new
+                {
+                    timestamp=row.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                    sender=row.Sender,
+                    content=row.Text,
+                    outgoing=row.Outgoing,
+                    server=row.ServerName
+                }),new System.Text.Json.JsonSerializerOptions{WriteIndented=true});
+                await FileIO.WriteTextAsync(file,json,UnicodeEncoding.Utf8);
+            }
+            else
+            {
+                var builder=new System.Text.StringBuilder();
+                builder.AppendLine("MCBot 对话记录");
+                builder.AppendLine($"导出时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}");
+                builder.AppendLine($"记录数量：{rows.Length}");
+                builder.AppendLine();
+                foreach(var row in rows.OrderBy(item=>item.Time))
+                    builder.Append('[').Append(row.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))
+                        .Append("] ").Append(row.Sender).Append("：").AppendLine(row.Text);
+                await FileIO.WriteTextAsync(file,builder.ToString(),UnicodeEncoding.Utf8);
+            }
+            ShowNotice($"已导出 {rows.Length:N0} 条对话记录。",InfoBarSeverity.Success);
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            App.LogRuntimeError("导出对话",ex.GetType().Name+"："+ex.Message);
+            ShowNotice("导出失败："+ex.Message,InfoBarSeverity.Error);
+        }
     }
     private async Task ClearHistoryAsync()
     {

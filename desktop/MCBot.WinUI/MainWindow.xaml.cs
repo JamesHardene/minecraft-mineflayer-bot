@@ -71,9 +71,6 @@ public sealed partial class MainWindow : Window
         var width=args.NewSize.Width;
         var searchWidth=width<720?180:340;
         if(SearchBox.Width!=searchWidth)SearchBox.Width=searchWidth;
-        var subtitle=width<780?"":"Rust 后端";
-        if(AppTitleBar.Subtitle!=subtitle)AppTitleBar.Subtitle=subtitle;
-
         // Keep the title bar live. Coalesce only bursts of small changes to
         // avoid rebuilding the whole navigation tree for each drag event.
         var now=Environment.TickCount64;

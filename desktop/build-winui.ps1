@@ -2,7 +2,6 @@ param(
     [string]$DotNet = 'dotnet',
     [string]$Proxy = '',
     [switch]$Test,
-    [switch]$Lite,
     [switch]$Full,
     [switch]$Zip
 )
@@ -38,9 +37,8 @@ try {
 finally { Pop-Location }
 
 $options=@()
-if($Lite -or $Full){
-    if($Lite -and $Full){throw 'Select one package per invocation'}
-    $variant=if($Full){'full'}else{'lite'}
+if($Full){
+    $variant='full'
     $work=New-Item -ItemType Directory -Path (Join-Path $repository ("artifacts\winui\$variant-"+[guid]::NewGuid().ToString('N').Substring(0,8)))
     Write-Output $work.FullName
     $source=New-Item -ItemType Directory -Path (Join-Path $work 'MCBot.WinUI')
@@ -49,12 +47,11 @@ if($Lite -or $Full){
     Get-ChildItem (Split-Path $project -Parent) -Exclude bin,obj | ForEach-Object {Copy-Item -LiteralPath $_.FullName -Destination $source.FullName -Recurse}
     $project=Join-Path $source 'MCBot.WinUI.csproj'
     $publish=Join-Path $work 'app'
-    $options=@('-p:WindowsAppSDKSelfContained=false','--no-self-contained',"-p:DesktopBackend=$backend",'-p:DebugType=none','-p:DebugSymbols=false','-p:NuGetAudit=false')
-    if($Full){$options[0]='-p:WindowsAppSDKSelfContained=true';$options[1]='--self-contained'}
+    $options=@('-p:WindowsAppSDKSelfContained=true','--self-contained',"-p:DesktopBackend=$backend",'-p:DebugType=none','-p:DebugSymbols=false','-p:NuGetAudit=false')
 }
 & $DotNet publish $project -c Release -p:Platform=x64 -o $publish --nologo @options
 if ($LASTEXITCODE -ne 0) { throw 'WinUI publish failed. Close MCBot before republishing.' }
-if(!$Lite -and !$Full){Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $publish -Force}
+if(!$Full){Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $publish -Force}
 $packageRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME '.nuget\packages' }
 $licenses = Join-Path $publish 'Licenses'
 New-Item -ItemType Directory -Path $licenses -Force | Out-Null
@@ -81,8 +78,8 @@ if ($Test) {
     }
     finally { Remove-Item Env:MCBOT_TEST_BACKEND -ErrorAction SilentlyContinue; Pop-Location }
 }
-if($Lite -or $Full){
-    & (Join-Path $PSScriptRoot 'Launcher\pack.ps1') -Publish $publish -Destination (Join-Path $repository 'dist\MCBot-Release-x64') -Full:$Full
+if($Full){
+    & (Join-Path $PSScriptRoot 'Launcher\pack.ps1') -Publish $publish -Destination (Join-Path $repository 'dist\MCBot-Release-x64') -Full
     return
 }
 if ($Zip) {

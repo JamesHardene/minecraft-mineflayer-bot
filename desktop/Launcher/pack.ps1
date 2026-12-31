@@ -27,10 +27,10 @@ $lines=foreach($file in $files){
 [IO.File]::WriteAllLines($list,[string[]]$lines)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($Publish,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
-$exe=Join-Path $work $(if($Full){'MCBot.exe'}else{'MCBot_lite.exe'})
-$define=if($Full){'/define:FULL'}else{'/define:LITE'}
+$exe=Join-Path $work 'MCBot.exe'
+$define='/define:FULL'
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $csc $define /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Net.Http.dll "/win32icon:$icon" "/win32manifest:$PSScriptRoot\..\MCBot.WinUI\app.manifest" "/resource:$zip,app.zip" "/resource:$list,files.txt" "/out:$exe" "$PSScriptRoot\Launcher.cs"
+& $csc $define /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "/win32icon:$icon" "/win32manifest:$PSScriptRoot\..\MCBot.WinUI\app.manifest" "/resource:$zip,app.zip" "/resource:$list,files.txt" "/out:$exe" "$PSScriptRoot\Launcher.cs"
 if($LASTEXITCODE){throw 'Launcher compilation failed'}
 $null=New-Item -ItemType Directory -Force $Destination
 Copy-Item -LiteralPath $exe -Destination $Destination -Force

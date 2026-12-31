@@ -4,7 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Grid x:Name="Root">
         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-        <TitleBar x:Name="AppTitleBar" Title="MCBot" Subtitle="Rust 后端"
+        <TitleBar x:Name="AppTitleBar" Title="MCBot"
                   IsBackButtonVisible="False"
                   IsPaneToggleButtonVisible="True"
                   PaneToggleRequested="PaneToggleRequested">
@@ -21,11 +21,11 @@
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="主页" Tag="主页" Icon="Home" AutomationProperties.AutomationId="nav-home" />
                 <NavigationViewItem Content="配置" Tag="配置" Icon="Setting" AutomationProperties.AutomationId="nav-config" />
-                <NavigationViewItem Content="AI" Tag="AI" AutomationProperties.AutomationId="nav-ai"><NavigationViewItem.Icon><FontIcon Glyph="&#xE945;" /></NavigationViewItem.Icon></NavigationViewItem>
+                <NavigationViewItem Content="AI" Tag="AI" AutomationProperties.AutomationId="nav-ai"><NavigationViewItem.Icon><FontIcon Glyph="&#xE99A;" /></NavigationViewItem.Icon></NavigationViewItem>
                 <NavigationViewItem Content="对话" Tag="对话" Icon="Message" AutomationProperties.AutomationId="nav-chat" />
             </NavigationView.MenuItems>
             <NavigationView.FooterMenuItems>
-                <NavigationViewItem Content="关于" Tag="关于" Icon="Help" AutomationProperties.AutomationId="nav-about" />
+                <NavigationViewItem Content="关于" Tag="关于" AutomationProperties.AutomationId="nav-about"><NavigationViewItem.Icon><FontIcon Glyph="&#xE946;" /></NavigationViewItem.Icon></NavigationViewItem>
             </NavigationView.FooterMenuItems>
             <ContentControl x:Name="ContentFrame"
                             HorizontalContentAlignment="Stretch"
