@@ -135,7 +135,7 @@ public sealed partial class MainWindow : Window
     {
         if(!succeeded)App.LogRuntimeError(settingName??"配置",message);
         SettingsNotice.Severity=succeeded?InfoBarSeverity.Success:InfoBarSeverity.Error;
-        var applied= succeeded && string.Equals(message.TrimEnd('。','.'),'已应用',StringComparison.Ordinal);
+        var applied= succeeded && string.Equals(message,"已应用",StringComparison.Ordinal);
         SettingsNotice.Title=applied?"已应用":succeeded?"修改成功":$"{settingName??"配置"}修改失败";
         SettingsNotice.Message=applied?string.Empty:message;
         ShowTimedNotice();
