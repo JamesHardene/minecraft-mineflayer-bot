@@ -94,9 +94,9 @@ var redirected=new UpdateService(new HttpClient(new FakeHandler(req=>{
     calls++;
     Check("Page before API",req.RequestUri!.AbsoluteUri==UpdateService.LatestPage);
     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found){
-            Headers={Location=new Uri(UpdateService.Repository+"/releases/tag/v2.0.9")}});
+            Headers={Location=new Uri(UpdateService.Repository+"/releases/tag/v2.0.10")}});
 })),clock);
-Check("Redirect detects update",(await redirected.CheckAsync()).Version=="v2.0.9");
+Check("Redirect detects update",(await redirected.CheckAsync()).Version=="v2.0.10");
 Check("Cached success",(await redirected.CheckAsync()).Message.Contains("缓存")&&calls==1);
 clock.Advance();
 Check("Cache expires",(await redirected.CheckAsync()).Code=="available"&&calls==2);
