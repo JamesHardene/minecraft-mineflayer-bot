@@ -21,7 +21,7 @@
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="主页" Tag="主页" Icon="Home" AutomationProperties.AutomationId="nav-home" />
                 <NavigationViewItem Content="配置" Tag="配置" Icon="Setting" AutomationProperties.AutomationId="nav-config" />
-                <NavigationViewItem Content="AI" Tag="AI" AutomationProperties.AutomationId="nav-ai"><NavigationViewItem.Icon><FontIcon Glyph="&#xE99A;" /></NavigationViewItem.Icon></NavigationViewItem>
+                <NavigationViewItem Content="AI" Tag="AI" AutomationProperties.AutomationId="nav-ai"><NavigationViewItem.Icon><PathIcon Data="F0 M9,1 A1,1 0 1 1 11,1 L11,4 H15 Q19,4 19,8 V9 H20 V13 H19 V14 Q19,18 15,18 H5 Q1,18 1,14 V13 H0 V9 H1 V8 Q1,4 5,4 H9 Z M5,5.5 Q2.5,5.5 2.5,8 V14 Q2.5,16.5 5,16.5 H15 Q17.5,16.5 17.5,14 V8 Q17.5,5.5 15,5.5 Z M6,9 A1,1 0 0 1 8,9 V11 A1,1 0 0 1 6,11 Z M12,9 A1,1 0 0 1 14,9 V11 A1,1 0 0 1 12,11 Z M7,13 H13 Q10,16 7,13 Z" /></NavigationViewItem.Icon></NavigationViewItem>
                 <NavigationViewItem Content="对话" Tag="对话" Icon="Message" AutomationProperties.AutomationId="nav-chat" />
             </NavigationView.MenuItems>
             <NavigationView.FooterMenuItems>

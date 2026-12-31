@@ -527,7 +527,8 @@ public sealed partial class ChatPage : Page
     {
         try
         {
-            var rows=historyResults.ToArray();
+            ApplyHistoryQuery();
+            var rows=historyResults.Reverse().ToArray();
             if(rows.Length==0){ShowNotice("当前没有可导出的对话记录。",InfoBarSeverity.Informational);return;}
             var picker=new FileSavePicker
             {
@@ -559,14 +560,14 @@ public sealed partial class ChatPage : Page
                 builder.AppendLine($"导出时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}");
                 builder.AppendLine($"记录数量：{rows.Length}");
                 builder.AppendLine();
-                foreach(var row in rows.OrderBy(item=>item.Time))
+                foreach(var row in rows)
                     builder.Append('[').Append(row.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))
                         .Append("] ").Append(row.Sender).Append("：").AppendLine(row.Text);
                 await FileIO.WriteTextAsync(file,builder.ToString(),UnicodeEncoding.Utf8);
             }
             ShowNotice($"已导出 {rows.Length:N0} 条对话记录。",InfoBarSeverity.Success);
         }
-        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        catch(Exception ex)
         {
             App.LogRuntimeError("导出对话",ex.GetType().Name+"："+ex.Message);
             ShowNotice("导出失败："+ex.Message,InfoBarSeverity.Error);
