@@ -242,6 +242,11 @@ sudo /usr/local/sbin/mcbot-uninstall
 - 添加回归测试，覆盖位置参数、缺失参数、百分号转义、异常索引和嵌套消息。
 - Windows 桌面版提供轻量和完整两种单文件。
 
+## v2.0.9 Windows 发布签名
+
+- Windows `MCBot.exe` 在构建产物上传前加入 Authenticode 签名。
+- Windows-only 构建继续跳过 Linux backend regression 和 Linux 打包。
+
 ## v2.0.8 历史记录侧栏布局修复
 
 - 历史记录搜索面板改为覆盖整个右侧内容区，铺满高度并优化密集结果的可读性。
