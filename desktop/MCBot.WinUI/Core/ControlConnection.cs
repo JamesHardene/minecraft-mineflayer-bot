@@ -86,6 +86,11 @@ internal sealed class ControlConnection : IDisposable
 
     public async Task SendAsync(string op, string text, CancellationToken cancellationToken)
     {
+        await RequestAsync(op, text, cancellationToken);
+    }
+
+    public async Task<JsonElement> RequestAsync(string op, string text, CancellationToken cancellationToken)
+    {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(12));
         var ct = timeout.Token;
@@ -99,9 +104,10 @@ internal sealed class ControlConnection : IDisposable
             var response = await completion.Task.WaitAsync(ct);
             if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
                 throw new InvalidOperationException(StringValue(response,"error") ?? "后端拒绝了这条消息。");
+            return response;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        { throw new TimeoutException("等待发送确认超时，请检查聊天记录后再试。"); }
+        { throw new TimeoutException(op=="reload_config"?"等待后台确认配置超时。":"等待发送确认超时，请检查聊天记录后再试。"); }
         finally { pending.TryRemove(id,out _); sendLock.Release(); }
     }
 

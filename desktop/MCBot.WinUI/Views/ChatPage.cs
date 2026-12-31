@@ -48,8 +48,10 @@ public sealed partial class ChatPage : Page
     }
     private readonly Button send=Ui.Button("发送","\uE724",true);
     private readonly Button historyButton=Ui.Button("查找历史","\uE721");
-    private readonly Button returnLive=Ui.Button("返回对话","\uE72B");
-    private readonly Button newMessages=new(){Content="查看新消息",Visibility=Visibility.Collapsed,HorizontalAlignment=HorizontalAlignment.Center};
+    // One reusable overlay button serves both cases where the user is away
+    // from the newest line: scrolling up in the live log and locating a
+    // historical message. It never creates a second page or message list.
+    private readonly Button latestButton=new(){Visibility=Visibility.Collapsed,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,16,16)};
     private readonly CalendarDatePicker fromDate=new(){PlaceholderText="不限开始日期",HorizontalAlignment=HorizontalAlignment.Stretch};
     private readonly CalendarDatePicker untilDate=new(){PlaceholderText="不限结束日期",HorizontalAlignment=HorizontalAlignment.Stretch};
     private readonly Button fromTime=new(){Content="00:00"};
@@ -146,7 +148,7 @@ public sealed partial class ChatPage : Page
         titleRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         var title=Ui.Text("对话","TitleTextBlockStyle");title.VerticalAlignment=VerticalAlignment.Center;titleRow.Children.Add(title);
         var headerActions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,VerticalAlignment=VerticalAlignment.Center};
-        returnLive.Visibility=Visibility.Collapsed;headerActions.Children.Add(returnLive);headerActions.Children.Add(historyButton);
+        headerActions.Children.Add(historyButton);
         Grid.SetColumn(headerActions,1);titleRow.Children.Add(headerActions);
         header.Children.Add(titleRow);header.Children.Add(sessionStatus);header.Children.Add(notice);root.Children.Add(header);
         var chatBody=new Grid{RowSpacing=10};chatBody.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});chatBody.RowDefinitions.Add(new(){Height=GridLength.Auto});
@@ -165,8 +167,16 @@ public sealed partial class ChatPage : Page
         messages.ContainerContentChanging+=RenderLogContainer;
         var conversation=Ui.Card(messages,new Thickness(0));conversation.Background=new SolidColorBrush(Windows.UI.Color.FromArgb(255,12,12,12));conversation.RequestedTheme=ElementTheme.Dark;chatBody.Children.Add(conversation);
         emptyState.Visibility=Visibility.Collapsed;emptyState.HorizontalAlignment=HorizontalAlignment.Center;emptyState.VerticalAlignment=VerticalAlignment.Center;emptyState.Margin=new Thickness(24);
-        newMessages.VerticalAlignment=VerticalAlignment.Bottom;newMessages.Margin=new Thickness(0,0,0,10);chatBody.Children.Add(newMessages);
-        newMessages.Click+=(_,_)=>ScrollToBottom();
+        latestButton.Content=new StackPanel
+        {
+            Orientation=Orientation.Horizontal,
+            Spacing=6,
+            Children={new FontIcon{Glyph="\uE74B",FontSize=14},new TextBlock{Text="最新",VerticalAlignment=VerticalAlignment.Center}}
+        };
+        AutomationProperties.SetName(latestButton,"跳转到最新对话");
+        ToolTipService.SetToolTip(latestButton,"跳转到最新对话");
+        chatBody.Children.Add(latestButton);
+        latestButton.Click+=(_,_)=>GoToLatest();
         hint=Ui.Card(hintText,new Thickness(10,6,10,6));
         hint.RequestedTheme=ElementTheme.Dark;
         hint.Background=ConsoleBrush("#292929");
@@ -246,7 +256,11 @@ public sealed partial class ChatPage : Page
         {
             // Keep a usable dense-results width while letting the pane reach
             // the right edge and the full height of the content area.
-            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(480,Math.Min(560,historySplit.ActualWidth*.46)));
+            // The history surface is an overlay, so it can use the available
+            // right-side workspace without pushing the live chat out of view.
+            // Keep a usable minimum for the date controls, then let it grow
+            // with the window instead of capping it at a fixed pixel width.
+            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(560,historySplit.ActualWidth*.68));
             if(Math.Abs(historySplit.OpenPaneLength-paneLength)>0.5)historySplit.OpenPaneLength=paneLength;
             if(historyScroll.MaxHeight!=double.PositiveInfinity)historyScroll.MaxHeight=double.PositiveInfinity;
         }
@@ -256,7 +270,6 @@ public sealed partial class ChatPage : Page
         closePane.Click+=(_,_)=>historySplit.IsPaneOpen=false;
         reset.Click+=(_,_)=>ResetFilters();export.Click+=async(_,_)=>await ExportHistoryAsync();clear.Click+=async(_,_)=>await ClearHistoryAsync();
         historyButton.Click+=(_,_)=>ShowHistory(true);
-        returnLive.Click+=(_,_)=>ShowHistory(false);
         searchDelay.Tick+=(_,_)=>ApplyHistoryQuery();
         keyword.TextChanged+=(_,_)=>ScheduleSearch();
         fromDate.DateChanged+=(_,_)=>ScheduleSearch();
@@ -315,7 +328,7 @@ public sealed partial class ChatPage : Page
         App.Session.Messages.CollectionChanged+=(_,args)=>
         {
             if(historyMode||!IsLoaded||args.NewItems==null)return;
-            if(!atBottom){newMessages.Visibility=Visibility.Visible;return;}
+            if(!atBottom){latestButton.Visibility=Visibility.Visible;return;}
             if(!scrollQueued)scrollQueued=queue.TryEnqueue(()=>
             {
                 scrollQueued=false;
@@ -327,7 +340,7 @@ public sealed partial class ChatPage : Page
             if(listScroll==null)
             {
                 listScroll=FindScroll(messages);
-                if(listScroll!=null)listScroll.ViewChanged+=(_,_)=>{HideHint();atBottom=listScroll.VerticalOffset+listScroll.ViewportHeight>=listScroll.ExtentHeight-32;if(atBottom)newMessages.Visibility=Visibility.Collapsed;};
+                if(listScroll!=null)listScroll.ViewChanged+=(_,_)=>{HideHint();atBottom=listScroll.VerticalOffset+listScroll.ViewportHeight>=listScroll.ExtentHeight-32;if(atBottom&&!historyMode)latestButton.Visibility=Visibility.Collapsed;};
             }
             if(!historyMode)DispatcherQueue.TryEnqueue(ScrollToBottom);
             Refresh();RefreshPersistenceWarning();
@@ -405,8 +418,7 @@ public sealed partial class ChatPage : Page
         jumpId=entry.Id;
         messages.ItemsSource=records;
         composer.Visibility=Visibility.Collapsed;
-        returnLive.Visibility=Visibility.Visible;
-        newMessages.Visibility=Visibility.Collapsed;
+        latestButton.Visibility=Visibility.Visible;
         sessionStatus.Text=entry.Time.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss")+" · 历史对话";
         Refresh();
         DispatcherQueue.TryEnqueue(()=>{
@@ -491,7 +503,7 @@ public sealed partial class ChatPage : Page
         }
         if(!historyMode)return;
         historyMode=false;jumpId=null;
-        composer.Visibility=Visibility.Visible;returnLive.Visibility=Visibility.Collapsed;
+        composer.Visibility=Visibility.Visible;latestButton.Visibility=Visibility.Collapsed;
         messages.ItemsSource=App.Session.Messages;
         inputState.Reset();Refresh();RefreshPersistenceWarning();
         DispatcherQueue.TryEnqueue(ScrollToBottom);
@@ -597,7 +609,22 @@ public sealed partial class ChatPage : Page
     {
         if(historyMode)return;
         messages.UpdateLayout();if(messages.Items.Count>0)messages.ScrollIntoView(messages.Items[^1],ScrollIntoViewAlignment.Default);
-        listScroll?.ChangeView(null,listScroll.ScrollableHeight,null,true);newMessages.Visibility=Visibility.Collapsed;atBottom=true;
+        listScroll?.ChangeView(null,listScroll.ScrollableHeight,null,true);latestButton.Visibility=Visibility.Collapsed;atBottom=true;
+    }
+    private void GoToLatest()
+    {
+        // Leaving a located historical message reuses the existing ListView
+        // and ItemsSource. No new page, handlers, or message copies are made.
+        if(historyMode)
+        {
+            historyMode=false;
+            jumpId=null;
+            composer.Visibility=Visibility.Visible;
+            messages.ItemsSource=App.Session.Messages;
+            inputState.Reset();
+            Refresh();
+        }
+        ScrollToBottom();
     }
     private static ScrollViewer? FindScroll(DependencyObject root)
     {

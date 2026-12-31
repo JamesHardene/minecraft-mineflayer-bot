@@ -2,7 +2,7 @@ use crate::ai::{
     parse_incoming_whisper, send_ai_request, AiRequestOptions, ChatMessage, ToolCallback,
 };
 use crate::config::{BotConfig, Redactor};
-use crate::mc::client::{run_session, ConnectOptions, McCommand, McEvent, PacketDebugEntry};
+use crate::mc::client::{run_session, ConnectOptions, McCommand, McEvent, PacketDebugEntry, SessionSettings};
 use crate::wiki::{
     extract_focus_keywords, extract_wiki_query, mc_wiki_tool_def, search_minecraft_wiki,
     WikiSearchOptions,
@@ -35,14 +35,14 @@ fn global_ai_chat_interval(chunk_delay_ms: u64) -> Duration {
 }
 
 struct GlobalChatPacer {
-    min_interval: Duration,
+    min_interval_ms: AtomicUsize,
     last_sent: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl GlobalChatPacer {
     fn new(min_interval: Duration) -> Self {
         Self {
-            min_interval,
+            min_interval_ms: AtomicUsize::new(min_interval.as_millis() as usize),
             last_sent: tokio::sync::Mutex::new(None),
         }
     }
@@ -57,7 +57,7 @@ impl GlobalChatPacer {
             bail!("bot is stopping");
         }
         if let Some(prev) = *last {
-            let wait = self.min_interval.saturating_sub(prev.elapsed());
+            let wait = Duration::from_millis(self.min_interval_ms.load(Ordering::Relaxed) as u64).saturating_sub(prev.elapsed());
             if !wait.is_zero() {
                 sleep(wait).await;
             }
@@ -174,6 +174,7 @@ fn write_runtime_log(level: &str, event: &str, fields: &Value) {
         "minecraft connection ended" => "已断开连接",
         "minecraft server kicked the bot" => "被服务器踢出",
         "minecraft client error" => "游戏连接失败",
+        "runtime configuration reloaded" => "已应用运行中配置",
         "scheduled reconnect" => "已安排重连",
         "ai whisper reply sent" => "AI 自动回复已发送",
         "ai whisper reply failed" => "AI 自动回复失败",
@@ -391,9 +392,21 @@ impl AiRuntimeState {
     }
 }
 
+fn session_settings(cfg: &BotConfig) -> SessionSettings {
+    SessionSettings {
+        allow_look: cfg.physics_enabled && cfg.anti_afk,
+        debug_packets: cfg.debug_packets,
+    }
+}
+
 struct SharedDaemon {
-    cfg: BotConfig,
-    redactor: Redactor,
+    session_settings: tokio::sync::watch::Sender<SessionSettings>,
+    // Keep the authenticated session fixed. A pending server change must never
+    // redirect login credentials or change the identity of a running bot.
+    cfg: Arc<BotConfig>,
+    live: tokio::sync::watch::Sender<Arc<BotConfig>>,
+    #[cfg(windows)]
+    reload_lock: tokio::sync::Mutex<()>,
     status: RwLock<BotStatus>,
     status_dirty: AtomicBool,
     status_writer: tokio::sync::Mutex<()>,
@@ -410,6 +423,57 @@ struct SharedDaemon {
 }
 
 impl SharedDaemon {
+    fn current(&self) -> Arc<BotConfig> {
+        self.live.borrow().clone()
+    }
+
+    fn redactor(&self) -> Redactor {
+        Redactor::from_config(&self.current())
+    }
+
+    #[cfg(windows)]
+    async fn reload(&self) -> Result<()> {
+        let _guard = self.reload_lock.lock().await;
+        let mut next = tokio::task::spawn_blocking(|| {
+            if !crate::config::resolve_config_file().try_exists()? {
+                bail!("配置文件不存在");
+            }
+            BotConfig::from_env()
+        }).await??;
+        let fixed = &self.cfg;
+        next.username.clone_from(&fixed.username);
+        next.login_password.clone_from(&fixed.login_password);
+        next.login_command.clone_from(&fixed.login_command);
+        next.login_delay_ms = fixed.login_delay_ms;
+        next.host.clone_from(&fixed.host);
+        next.version.clone_from(&fixed.version);
+        next.port = fixed.port;
+
+        let old = self.current();
+        let mut status = self.status.write().await;
+        status.server_name.clone_from(&next.server_name);
+        {
+            let mut ai = self.ai_state.lock().unwrap();
+            if !next.ai_context_enabled || next.ai_max_history == 0
+                || old.ai_api_url != next.ai_api_url || old.ai_api_key != next.ai_api_key
+            {
+                ai.histories.clear();
+                ai.tool_cap_cache.clear();
+            }
+            self.ai_chat_pacer.min_interval_ms.store(
+                global_ai_chat_interval(next.ai_chunk_delay_ms).as_millis() as usize, Ordering::Relaxed);
+            if session_settings(&old) != session_settings(&next) {
+                self.session_settings.send_replace(session_settings(&next));
+            }
+            self.live.send_replace(Arc::new(next));
+        }
+        drop(status);
+        self.mark_dirty();
+        self.broadcast_event(json!({"event":"status", "status":self.status_snapshot_json().await}));
+        log_json(&self.redactor(), "info", "runtime configuration reloaded", json!({}));
+        Ok(())
+    }
+
     async fn status_snapshot_json(&self) -> Value {
         let st = self.status.read().await.clone();
         let mut val = serde_json::to_value(st).unwrap_or(Value::Null);
@@ -422,8 +486,9 @@ impl SharedDaemon {
         if let Value::Object(fields) = &mut val {
             #[cfg(windows)]
             {
-                fields.insert("autoReconnect".into(), json!(self.cfg.auto_reconnect));
-                fields.insert("stopOnKick".into(), json!(self.cfg.stop_on_kick));
+                let cfg = self.current();
+                fields.insert("autoReconnect".into(), json!(cfg.auto_reconnect));
+                fields.insert("stopOnKick".into(), json!(cfg.stop_on_kick));
                 fields.insert("haltedOnKick".into(), json!(self.halted_on_kick.load(Ordering::Acquire)));
             }
             fields.insert("aiMetrics".into(), json!({
@@ -431,7 +496,7 @@ impl SharedDaemon {
                 "averageTtftMs": average_ttft_ms
             }));
         }
-        self.redactor.redact_value(&val)
+        self.redactor().redact_value(&val)
     }
 
     fn mark_dirty(&self) {
@@ -481,7 +546,7 @@ impl SharedDaemon {
                 let _ = fs::remove_file(&tmp_path);
                 if !self.status_warn_shown.swap(true, Ordering::AcqRel) {
                     log_json(
-                        &self.redactor,
+                        &self.redactor(),
                         "warn",
                         "could not write status file",
                         json!({ "error": e.to_string(), "statusFile": path.display().to_string() }),
@@ -492,7 +557,7 @@ impl SharedDaemon {
     }
 
     fn broadcast_event(&self, payload: Value) {
-        let redacted = self.redactor.redact_value(&payload);
+        let redacted = self.redactor().redact_value(&payload);
         let _ = self.event_broadcast.send(redacted);
     }
 
@@ -510,12 +575,6 @@ impl SharedDaemon {
         } else {
             bail!("bot is not connected");
         }
-    }
-
-    async fn send_ai_chat(&self, text: String) -> Result<()> {
-        self.ai_chat_pacer
-            .run_paced(&self.stopping, || self.send_mc_chat(text))
-            .await
     }
 
     async fn trigger_shutdown(&self) {
@@ -550,7 +609,43 @@ impl SharedDaemon {
     }
 }
 
-fn reply_limit(shared: &SharedDaemon, sender: &str) -> usize {
+// A request and its Wiki callbacks must use the same endpoint/key pair.
+struct AiRequestContext {
+    daemon: Arc<SharedDaemon>,
+    cfg: Arc<BotConfig>,
+    redactor: Redactor,
+}
+
+impl AiRequestContext {
+    fn active(&self) -> bool {
+        let live = self.current();
+        live.ai_enabled
+            && self.cfg.ai_api_url == live.ai_api_url
+            && self.cfg.ai_api_key == live.ai_api_key
+            && self.cfg.ai_allowlist == live.ai_allowlist
+            && self.cfg.ai_blocklist == live.ai_blocklist
+    }
+
+    async fn send_ai_chat(&self, text: String) -> Result<()> {
+        self.ai_chat_pacer
+            .run_paced(&self.stopping, || async {
+                if !self.active() {
+                    bail!("AI 配置已更改，已取消旧回复");
+                }
+                self.send_mc_chat(text).await
+            })
+            .await
+    }
+}
+
+impl std::ops::Deref for AiRequestContext {
+    type Target = SharedDaemon;
+    fn deref(&self) -> &SharedDaemon {
+        &self.daemon
+    }
+}
+
+fn reply_limit(shared: &AiRequestContext, sender: &str) -> usize {
     let overhead = shared.cfg.ai_reply_command.chars().count() + sender.chars().count() + 2;
     shared.cfg.ai_max_reply_length.min(250usize.saturating_sub(overhead)).max(16)
 }
@@ -592,7 +687,7 @@ fn compute_wiki_thinking_delay_ms(lookup_count: usize) -> u64 {
 }
 
 struct ThinkingNotifier {
-    shared: Arc<SharedDaemon>,
+    shared: Arc<AiRequestContext>,
     sender: String,
     preview: mpsc::Sender<String>,
     count: AtomicUsize,
@@ -604,7 +699,7 @@ struct ThinkingNotifier {
 }
 
 impl ThinkingNotifier {
-    fn new(shared: Arc<SharedDaemon>, sender: String, preview: mpsc::Sender<String>) -> Arc<Self> {
+    fn new(shared: Arc<AiRequestContext>, sender: String, preview: mpsc::Sender<String>) -> Arc<Self> {
         Arc::new(Self {
             shared,
             sender,
@@ -689,7 +784,7 @@ impl ThinkingNotifier {
 }
 
 struct InFlightGuard {
-    shared: Arc<SharedDaemon>,
+    shared: Arc<AiRequestContext>,
     player_key: String,
 }
 
@@ -702,7 +797,7 @@ impl Drop for InFlightGuard {
 }
 
 struct QueueWaitGuard {
-    shared: Arc<SharedDaemon>,
+    shared: Arc<AiRequestContext>,
     active: bool,
 }
 
@@ -797,7 +892,7 @@ where
     }
 }
 
-fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message: Option<Value>) {
+fn handle_ai_whisper(shared: Arc<AiRequestContext>, plain_text: String, json_message: Option<Value>) {
     if !shared.cfg.ai_enabled
         || shared.cfg.ai_api_url.is_empty()
         || shared.stopping.load(Ordering::Acquire)
@@ -1061,6 +1156,9 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
                 }
             };
 
+            if !shared.active() {
+                break;
+            }
             let (tx, mut rx) = mpsc::channel(1);
             let notifier = ThinkingNotifier::new(Arc::clone(&shared), current_sender.clone(), tx);
             if let Some(sent_at) = queue_notice_sent_at {
@@ -1261,7 +1359,7 @@ fn handle_ai_whisper(shared: Arc<SharedDaemon>, plain_text: String, json_message
 }
 
 async fn request_ai_reply(
-    shared: Arc<SharedDaemon>,
+    shared: Arc<AiRequestContext>,
     sender: String,
     content: String,
     notifier: Arc<ThinkingNotifier>,
@@ -1324,7 +1422,7 @@ async fn request_ai_reply(
     };
 
     let run_pre_search = |mode: String,
-                          shared_ref: Arc<SharedDaemon>,
+                          shared_ref: Arc<AiRequestContext>,
                           sender_ref: String,
                           content_ref: String,
                           messages_ref: Vec<ChatMessage>,
@@ -1564,14 +1662,18 @@ async fn request_ai_reply(
             next_hist = next_hist[next_hist.len() - max_msgs..].to_vec();
         }
         let snap = latest_wiki.lock().unwrap().clone().or(prior_wiki);
-        shared.ai_state.lock().unwrap().histories.insert(
-            player_key,
-            PlayerAiHistory {
-                updated_at: Instant::now(),
-                messages: next_hist,
-                last_wiki: snap,
-            },
-        );
+        let mut state = shared.ai_state.lock().unwrap();
+        let live = shared.current();
+        if shared.active() && live.ai_context_enabled && live.ai_max_history > 0 {
+            state.histories.insert(
+                player_key,
+                PlayerAiHistory {
+                    updated_at: Instant::now(),
+                    messages: next_hist,
+                    last_wiki: snap,
+                },
+            );
+        }
     }
 
     let titles = wiki_titles.lock().unwrap().clone();
@@ -1587,7 +1689,7 @@ async fn request_ai_reply(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_auto_tool_mode<F, Fut>(
-    shared: Arc<SharedDaemon>,
+    shared: Arc<AiRequestContext>,
     sender: &str,
     content: &str,
     messages: &[ChatMessage],
@@ -1605,7 +1707,7 @@ async fn run_auto_tool_mode<F, Fut>(
 where
     F: FnOnce(
         String,
-        Arc<SharedDaemon>,
+        Arc<AiRequestContext>,
         String,
         String,
         Vec<ChatMessage>,
@@ -1848,7 +1950,7 @@ async fn run_control_server(shared: Arc<SharedDaemon>) -> Result<()> {
     let listener = UnixListener::bind(sock_path)?;
     let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o660));
     log_json(
-        &shared.redactor,
+        &shared.redactor(),
         "info",
         "control socket listening",
         json!({ "controlSocket": sock_path.display().to_string() }),
@@ -1862,7 +1964,7 @@ async fn run_control_server(shared: Arc<SharedDaemon>) -> Result<()> {
                     break;
                 }
                 log_json(
-                    &shared.redactor,
+                    &shared.redactor(),
                     "warn",
                     "control socket accept error",
                     json!({ "error": e.to_string() }),
@@ -1900,7 +2002,7 @@ async fn run_control_server(shared: Arc<SharedDaemon>) -> Result<()> {
                                     Ok(req) => handle_control_request(&shared_c, &req, &mut subscribed).await,
                                     Err(e) => json!({ "id": null, "ok": false, "error": format!("invalid JSON request: {}", e) }),
                                 };
-                                let redacted = shared_c.redactor.redact_value(&resp);
+                                let redacted = shared_c.redactor().redact_value(&resp);
                                 if write_half.write_all(format!("{}\n", redacted).as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -1950,7 +2052,7 @@ async fn open_windows_control(shared: &SharedDaemon) -> Result<(tokio::net::TcpL
     fs::rename(&tmp_path, info_path)?;
 
     log_json(
-        &shared.redactor,
+        &shared.redactor(),
         "info",
         "control tcp server listening",
         json!({ "port": port, "controlFile": info_path.display().to_string() }),
@@ -1974,7 +2076,7 @@ async fn run_control_server(
                     break;
                 }
                 log_json(
-                    &shared.redactor,
+                    &shared.redactor(),
                     "warn",
                     "control tcp accept error",
                     json!({ "error": e.to_string() }),
@@ -2023,7 +2125,7 @@ async fn run_control_server(
                                     }
                                     Err(e) => json!({ "id": null, "ok": false, "error": format!("invalid JSON request: {}", e) }),
                                 };
-                                let redacted = shared_c.redactor.redact_value(&resp);
+                                let redacted = shared_c.redactor().redact_value(&resp);
                                 if write_half.write_all(format!("{}\n", redacted).as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -2139,13 +2241,18 @@ async fn handle_control_request(
                 n
             };
             log_json(
-                &shared.redactor,
+                &shared.redactor(),
                 "info",
                 "ai conversation histories cleared",
                 json!({ "cleared": cleared }),
             );
             json!({ "id": id, "ok": true, "op": "clear_ai_history", "cleared": cleared })
         }
+        #[cfg(windows)]
+        "reload_config" => match shared.reload().await {
+            Ok(()) => json!({"id": id, "ok": true, "op": op}),
+            Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+        },
         "shutdown" => {
             let shared_s = Arc::clone(shared);
             tokio::spawn(async move {
@@ -2163,16 +2270,11 @@ async fn handle_control_request(
 }
 
 pub async fn run_daemon() -> Result<()> {
-    #[cfg(not(unix))]
-    {
-        let cfg_path = crate::config::resolve_config_file();
-        crate::config::load_env_file_defaults(&cfg_path)?;
-    }
-    let cfg = BotConfig::from_env()?;
+    let cfg = Arc::new(BotConfig::from_env()?);
     #[cfg(not(unix))]
     let _instance = crate::config::try_control_lock(&cfg.control_socket, "daemon")
         .map_err(|e| anyhow!("后台已运行或无法锁定控制端点：{e}"))?;
-    let redactor = Redactor::from_config(&cfg);
+    let (live, _) = tokio::sync::watch::channel(cfg.clone());
     let (event_tx, _) = broadcast::channel::<Value>(256);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -2180,8 +2282,11 @@ pub async fn run_daemon() -> Result<()> {
     let ai_chat_interval = global_ai_chat_interval(cfg.ai_chunk_delay_ms);
     let shared = Arc::new(SharedDaemon {
         status: RwLock::new(BotStatus::new(&cfg)),
+        session_settings: tokio::sync::watch::channel(session_settings(&cfg)).0,
         cfg,
-        redactor,
+        live,
+        #[cfg(windows)]
+        reload_lock: tokio::sync::Mutex::new(()),
         status_writer: tokio::sync::Mutex::new(()),
         status_dirty: AtomicBool::new(true),
         status_warn_shown: AtomicBool::new(false),
@@ -2201,19 +2306,48 @@ pub async fn run_daemon() -> Result<()> {
     let endpoint = open_windows_control(&shared).await?;
     shared.flush_status(true).await;
 
+    // Resize one shared semaphore without cancelling existing requests or
+    // creating a second queue. Retire permits as requests finish.
+    #[cfg(windows)]
+    {
+        let mut updates = shared.live.subscribe();
+        let slots = shared.ai_semaphore.clone();
+        tokio::spawn(async move {
+            let mut capacity = ai_max_concurrent;
+            loop {
+                let target = updates.borrow_and_update().ai_max_concurrent;
+                if target > capacity {
+                    slots.add_permits(target - capacity);
+                    capacity = target;
+                }
+                tokio::select! {
+                    result = updates.changed() => if result.is_err() { break; },
+                    Ok(permit) = slots.acquire(), if capacity > target => {
+                        permit.forget();
+                        capacity -= 1;
+                    }
+                }
+            }
+        });
+    }
+
     // Periodic status flusher (dirty-flag atomic write)
     let shared_flush = Arc::clone(&shared);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(
-            shared_flush.cfg.status_interval_ms.max(1000),
-        ));
+        let mut updates = shared_flush.live.subscribe();
         let mut last_cleanup = Instant::now();
+        let mut last_tick = Instant::now();
         loop {
-            interval.tick().await;
+            let cfg = updates.borrow_and_update().clone();
+            tokio::select! {
+                _ = sleep(Duration::from_millis(cfg.status_interval_ms).saturating_sub(last_tick.elapsed())) => {}
+                _ = updates.changed() => continue,
+            }
+            last_tick = Instant::now();
             if last_cleanup.elapsed() >= Duration::from_secs(60) {
                 let mut state = shared_flush.ai_state.lock().unwrap();
-                state.prune_histories(Duration::from_millis(shared_flush.cfg.ai_history_ttl_ms));
-                state.last_reply_at.retain(|_, at| at.elapsed() < Duration::from_millis(shared_flush.cfg.ai_cooldown_ms));
+                state.prune_histories(Duration::from_millis(cfg.ai_history_ttl_ms));
+                state.last_reply_at.retain(|_, at| at.elapsed() < Duration::from_millis(cfg.ai_cooldown_ms));
                 last_cleanup = Instant::now();
             }
             if shared_flush.stopping.load(Ordering::Acquire) {
@@ -2239,7 +2373,7 @@ pub async fn run_daemon() -> Result<()> {
         let server = run_control_server(Arc::clone(&shared_ctrl), endpoint);
         if let Err(e) = server.await {
             log_json(
-                &shared_ctrl.redactor,
+                &shared_ctrl.redactor(),
                 "error",
                 "control socket server error",
                 json!({ "error": e.to_string() }),
@@ -2255,7 +2389,7 @@ pub async fn run_daemon() -> Result<()> {
     });
 
     // Windows persists the final reason for the dashboard, even without a subscriber.
-    let halt_on_kick = shared.cfg.stop_on_kick || (cfg!(windows) && !shared.cfg.auto_reconnect);
+
     // Main connection + reconnect loop
     loop {
         if shared.stopping.load(Ordering::Acquire) {
@@ -2279,7 +2413,7 @@ pub async fn run_daemon() -> Result<()> {
             "status": shared.status_snapshot_json().await
         }));
         log_json(
-            &shared.redactor,
+            &shared.redactor(),
             "info",
             "connecting to minecraft server",
             json!({
@@ -2301,13 +2435,13 @@ pub async fn run_daemon() -> Result<()> {
             port: shared.cfg.port,
             username: shared.cfg.username.clone(),
             version: shared.cfg.version.clone(),
-            physics_enabled: shared.cfg.physics_enabled,
-            debug_packets: shared.cfg.debug_packets,
+            runtime: shared.session_settings.subscribe(),
         };
 
         let mut session_handle = tokio::spawn(run_session(connect_opts, mc_evt_tx, mc_cmd_rx));
         let mut login_sent_this_session = false;
         let mut kicked_this_session = false;
+        let mut halt_on_kick = false;
         let mut last_kick_packets: Vec<PacketDebugEntry> = Vec::new();
         let mut anti_afk_handle: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -2343,7 +2477,7 @@ pub async fn run_daemon() -> Result<()> {
                             }
                             shared.flush_status(true).await;
                             log_json(
-                                &shared.redactor,
+                                &shared.redactor(),
                                 "info",
                                 "minecraft login completed",
                                 json!({ "username": username, "uuid": uuid, "protocol": protocol }),
@@ -2378,7 +2512,7 @@ pub async fn run_daemon() -> Result<()> {
                                 "event": "status",
                                 "status": shared.status_snapshot_json().await
                             }));
-                            log_json(&shared.redactor, "info", "minecraft spawn completed", json!({}));
+                            log_json(&shared.redactor(), "info", "minecraft spawn completed", json!({}));
 
                             // Schedule /l server login once per session
                             if !login_sent_this_session {
@@ -2395,13 +2529,13 @@ pub async fn run_daemon() -> Result<()> {
                                         }
                                         match s_login.send_mc_chat(cmd_str).await {
                                             Ok(()) => log_json(
-                                                &s_login.redactor,
+                                                &s_login.redactor(),
                                                 "info",
                                                 "server login command sent",
                                                 json!({ "command": cmd_name }),
                                             ),
                                             Err(e) => log_json(
-                                                &s_login.redactor,
+                                                &s_login.redactor(),
                                                 "warn",
                                                 "server login command failed",
                                                 json!({ "command": cmd_name, "error": e.to_string() }),
@@ -2412,22 +2546,34 @@ pub async fn run_daemon() -> Result<()> {
                             }
 
                             // Schedule Anti-AFK ONLY when physics_enabled && anti_afk
-                            if shared.cfg.anti_afk && shared.cfg.physics_enabled && anti_afk_handle.is_none() {
+                            if anti_afk_handle.is_none() {
                                 let s_afk = Arc::clone(&shared);
                                 let tx_afk = mc_cmd_tx.clone();
-                                let first_delay = if shared.cfg.login_password.is_some() {
-                                    shared.cfg.anti_afk_interval_ms.max(shared.cfg.login_delay_ms + 5000)
-                                } else {
-                                    shared.cfg.anti_afk_interval_ms
-                                };
+                                let mut updates = shared.live.subscribe();
                                 anti_afk_handle = Some(tokio::spawn(async move {
-                                    let mut wait_ms = first_delay;
+                                    let mut last = Instant::now();
+                                    let mut first = true;
                                     loop {
+                                        let cfg = updates.borrow_and_update().clone();
+                                        let wait_ms = if first && cfg.login_password.is_some() {
+                                            cfg.anti_afk_interval_ms.max(cfg.login_delay_ms + 5000)
+                                        } else {
+                                            cfg.anti_afk_interval_ms
+                                        };
                                         let jitter: u64 = rand::thread_rng().gen_range(0..5000);
-                                        sleep(Duration::from_millis((wait_ms + jitter).max(1000))).await;
+                                        tokio::select! {
+                                            _ = updates.changed() => {
+                                                if !session_settings(&cfg).allow_look { last = Instant::now(); }
+                                                continue;
+                                            }
+                                            _ = sleep(Duration::from_millis(wait_ms + jitter).saturating_sub(last.elapsed())), if session_settings(&cfg).allow_look => {}
+                                        }
                                         if s_afk.stopping.load(Ordering::Acquire) {
                                             break;
                                         }
+                                        if !session_settings(&s_afk.current()).allow_look { continue; }
+                                        first = false;
+                                        last = Instant::now();
                                         let (yaw, pitch) = {
                                             let mut yp = s_afk.bot_yaw_pitch.lock().unwrap();
                                             let mut rng = rand::thread_rng();
@@ -2441,7 +2587,6 @@ pub async fn run_daemon() -> Result<()> {
                                         if matches!(tx_afk.try_send(McCommand::Look { yaw, pitch }), Err(mpsc::error::TrySendError::Closed(_))) {
                                             break;
                                         }
-                                        wait_ms = s_afk.cfg.anti_afk_interval_ms;
                                     }
                                 }));
                             }
@@ -2475,7 +2620,7 @@ pub async fn run_daemon() -> Result<()> {
                         }
                         McEvent::Chat { plain_text, json_message, position, sender } => {
                             let clean: String = shared
-                                .redactor
+                                .redactor()
                                 .redact_str(&plain_text.replace(['\r', '\n'], " "))
                                 .chars()
                                 .take(shared.cfg.control_max_text)
@@ -2491,14 +2636,24 @@ pub async fn run_daemon() -> Result<()> {
                                     "verified": false
                                 });
                                 shared.broadcast_event(evt_json.clone());
-                                log_json(&shared.redactor, "info", "minecraft message received", evt_json);
-                                handle_ai_whisper(Arc::clone(&shared), plain_text, json_message);
+                                log_json(&shared.redactor(), "info", "minecraft message received", evt_json);
+                                let cfg = shared.current();
+                                if cfg.ai_enabled {
+                                    let context = AiRequestContext {
+                                        daemon: shared.clone(),
+                                        redactor: Redactor::from_config(&cfg),
+                                        cfg,
+                                    };
+                                    handle_ai_whisper(Arc::new(context), plain_text, json_message);
+                                }
                             }
                         }
                         McEvent::Kicked { reason, last_packets } => {
                             kicked_this_session = true;
+                            let policy = shared.current();
+                            halt_on_kick = policy.stop_on_kick || (cfg!(windows) && !policy.auto_reconnect);
                             last_kick_packets = last_packets.clone();
-                            let clean_reason = shared.redactor.redact_str(&reason);
+                            let clean_reason = shared.redactor().redact_str(&reason);
                             {
                                 let mut st = shared.status.write().await;
                                 st.status = "kicked".into();
@@ -2520,16 +2675,16 @@ pub async fn run_daemon() -> Result<()> {
                             }));
                             let mut details = json!({
                                 "reason": clean_reason,
-                                "stopOnKick": shared.cfg.stop_on_kick
+                                "stopOnKick": policy.stop_on_kick
                             });
-                            if shared.cfg.debug_packets {
+                            if shared.current().debug_packets {
                                 details["lastPackets"] = serde_json::to_value(&last_packets).unwrap_or(Value::Null);
                             }
-                            log_json(&shared.redactor, "warn", "minecraft server kicked the bot", details);
+                            log_json(&shared.redactor(), "warn", "minecraft server kicked the bot", details);
                         }
                         McEvent::PacketDebug(entry) => {
                             log_json(
-                                &shared.redactor,
+                                &shared.redactor(),
                                 "info",
                                 "packet",
                                 serde_json::to_value(entry).unwrap_or(Value::Null),
@@ -2546,14 +2701,14 @@ pub async fn run_daemon() -> Result<()> {
         *shared.active_cmd_tx.write().await = None;
 
         if let Err(err) = session_result {
-            let msg = shared.redactor.redact_str(&err.to_string());
+            let msg = shared.redactor().redact_str(&err.to_string());
             {
                 let mut st = shared.status.write().await;
                 st.status = "error".into();
                 st.last_error = Some(msg.clone());
             }
             log_json(
-                &shared.redactor,
+                &shared.redactor(),
                 "error",
                 "minecraft client error",
                 json!({ "error": msg, "version": shared.cfg.version }),
@@ -2591,20 +2746,20 @@ pub async fn run_daemon() -> Result<()> {
         }));
         let mut end_details = json!({
             "stopOnKick": stop_after_kick,
-            "autoReconnect": shared.cfg.auto_reconnect
+            "autoReconnect": shared.current().auto_reconnect
         });
-        if shared.cfg.debug_packets && !last_kick_packets.is_empty() {
+        if shared.current().debug_packets && !last_kick_packets.is_empty() {
             end_details["lastPackets"] =
                 serde_json::to_value(&last_kick_packets).unwrap_or(Value::Null);
         }
-        log_json(&shared.redactor, "info", "minecraft connection ended", end_details);
+        log_json(&shared.redactor(), "info", "minecraft connection ended", end_details);
 
         if shared.stopping.load(Ordering::Acquire) {
             break;
         }
         if stop_after_kick {
             log_json(
-                &shared.redactor,
+                &shared.redactor(),
                 "warn",
                 if cfg!(windows) { "stopping daemon after kick; manual start required" }
                 else { "auto-reconnect halted after kick (MC_STOP_ON_KICK=true); restart service to reconnect" },
@@ -2614,41 +2769,59 @@ pub async fn run_daemon() -> Result<()> {
             let _ = shutdown_rx.changed().await;
             break;
         }
-        if !shared.cfg.auto_reconnect {
-            log_json(
-                &shared.redactor,
-                "warn",
-                "auto-reconnect disabled (MC_AUTO_RECONNECT=false); restart service to reconnect",
-                json!({}),
-            );
-            let _ = shutdown_rx.changed().await;
-            break;
-        }
+        let mut updates = shared.live.subscribe();
+        let started = Instant::now();
+        'reconnect: loop {
+            let delay;
+            let cfg = updates.borrow_and_update().clone();
+            let policy = (cfg.auto_reconnect, cfg.reconnect_initial_ms, cfg.reconnect_max_ms, cfg.reconnect_jitter_ms);
+            if !cfg.auto_reconnect {
+                delay = Duration::ZERO;
+                let mut st = shared.status.write().await;
+                st.next_reconnect_at = None;
+                if st.status == "reconnecting" { st.status = "offline".into(); }
+                drop(st);
+                shared.flush_status(true).await;
+                log_json(&shared.redactor(), "info", "auto-reconnect disabled", json!({}));
+            } else {
+                let delay_ms = reconnect_delay_ms(&cfg, attempt.max(1)).saturating_sub(started.elapsed().as_millis() as u64);
+                let next_at = (Utc::now() + chrono::Duration::milliseconds(delay_ms as i64))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                {
+                    let mut st = shared.status.write().await;
+                    st.status = "reconnecting".into();
+                    st.next_reconnect_at = Some(next_at);
+                }
+                shared.flush_status(true).await;
+                #[cfg(not(unix))]
+                shared.broadcast_event(json!({
+                    "event": "status",
+                    "status": shared.status_snapshot_json().await
+                }));
+                log_json(
+                    &shared.redactor(),
+                    "info",
+                    "scheduled reconnect",
+                    json!({ "delaySeconds": (delay_ms + 999) / 1000, "attempt": attempt }),
+                );
 
-        let delay_ms = reconnect_delay_ms(&shared.cfg, attempt.max(1));
-        let next_at = (Utc::now() + chrono::Duration::milliseconds(delay_ms as i64))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        {
-            let mut st = shared.status.write().await;
-            st.status = "reconnecting".into();
-            st.next_reconnect_at = Some(next_at);
-        }
-        shared.flush_status(true).await;
-        #[cfg(not(unix))]
-        shared.broadcast_event(json!({
-            "event": "status",
-            "status": shared.status_snapshot_json().await
-        }));
-        log_json(
-            &shared.redactor,
-            "info",
-            "scheduled reconnect",
-            json!({ "delaySeconds": (delay_ms + 999) / 1000, "attempt": attempt }),
-        );
-
-        tokio::select! {
-            _ = sleep(Duration::from_millis(delay_ms)) => {}
-            _ = shutdown_rx.changed() => { break; }
+                delay = Duration::from_millis(delay_ms);
+            }
+            let timer = sleep(delay);
+            tokio::pin!(timer);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break 'reconnect,
+                    _ = updates.changed() => {
+                        let next = updates.borrow_and_update();
+                        if policy != (next.auto_reconnect, next.reconnect_initial_ms, next.reconnect_max_ms, next.reconnect_jitter_ms) {
+                            break;
+                        }
+                    }
+                    _ = &mut timer, if cfg.auto_reconnect => break 'reconnect,
+                }
+            }
         }
     }
 

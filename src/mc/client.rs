@@ -95,6 +95,12 @@ pub enum McCommand {
     Disconnect,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SessionSettings {
+    pub allow_look: bool,
+    pub debug_packets: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
     pub host: String,
@@ -102,8 +108,7 @@ pub struct ConnectOptions {
     pub username: String,
     /// `"auto"` or specific MC version/protocol string (770-775).
     pub version: String,
-    pub physics_enabled: bool,
-    pub debug_packets: bool,
+    pub runtime: tokio::sync::watch::Receiver<SessionSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,7 +311,9 @@ async fn run_session_at(
 
     let mut compression: Option<i32> = None;
     let mut state = ConnState::Login;
-    let mut debug_ring = DebugRing::new(opts.debug_packets);
+    let mut runtime = opts.runtime;
+    let mut debug_ring = DebugRing::new(runtime.borrow_and_update().debug_packets);
+    let mut watching = true;
 
     // 1. Handshake (next_state = 2 Login)
     let mut hs = PacketWriter::with_id(0x00);
@@ -390,6 +397,13 @@ async fn run_session_at(
     let mut packets = super::codec::PacketBuffer::default();
     loop {
         tokio::select! {
+            change = runtime.changed(), if watching => {
+                watching = change.is_ok();
+                debug_ring.enabled = runtime.borrow_and_update().debug_packets;
+                if !debug_ring.enabled {
+                    debug_ring.entries.clear();
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(McCommand::Disconnect) | None => {
@@ -410,7 +424,7 @@ async fn run_session_at(
                         }
                     }
                     Some(McCommand::Look { yaw, pitch }) => {
-                        if state == ConnState::Play && opts.physics_enabled {
+                        if state == ConnState::Play && runtime.borrow().allow_look {
                             pos_yaw = yaw;
                             pos_pitch = pitch;
                             let mut w = PacketWriter::with_id(spec.play_c2s.look);
@@ -1216,8 +1230,7 @@ mod srv_tests {
             port: 25565,
             username: "TestBot".into(),
             version: "auto".into(),
-            physics_enabled: false,
-            debug_packets: false,
+            runtime: tokio::sync::watch::channel(SessionSettings::default()).1,
         };
         let (events, _rx) = mpsc::channel(8);
         let (_tx, commands) = mpsc::channel(8);

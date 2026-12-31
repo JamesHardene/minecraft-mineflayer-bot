@@ -15,6 +15,11 @@ public sealed class BackendService : IAsyncDisposable
     public string DataDirectory { get; }
     public bool PasswordConfigured { get; private set; }
     public bool AiApiKeyConfigured { get; private set; }
+    public string? ReloadWarning { get; private set; }
+    public bool ReloadConfirmed { get; private set; }
+    public static bool RequiresRestart(string key) => key is
+        "MC_HOST" or "MC_PORT" or "MC_VERSION" or "MC_USERNAME" or "MC_AUTH"
+        or "MC_LOGIN_PASSWORD" or "MC_LOGIN_COMMAND" or "MC_LOGIN_DELAY_SECONDS";
     public bool Ready { get; private set; }
     public string? StartupError { get; private set; }
     private string? connectionError;
@@ -214,8 +219,30 @@ public sealed class BackendService : IAsyncDisposable
             request["aiApiKeyAction"] = apiKey.Length == 0 ? "clear" : "set";
             if (apiKey.Length > 0) request["aiApiKey"] = apiKey;
         }
-        try { await ConfigAsync(request, CancellationToken.None); return null; }
+        try { await ConfigAsync(request, CancellationToken.None); }
         catch (Exception ex) { return ex.Message; }
+
+        // Persistence succeeded. A missing acknowledgement must not roll back the editor.
+        ReloadWarning = null;
+        ReloadConfirmed = false;
+        if (apiKey == null && values.Keys.All(RequiresRestart)) return null;
+        try
+        {
+            if (connection == null && File.Exists(ControlPath))
+                await TryConnectAsync(lifetime.Token);
+            if (connection is {} channel)
+            {
+                var ack = await channel.RequestAsync("reload_config", "", lifetime.Token);
+                if (!ack.TryGetProperty("op",out var op) || op.GetString() != "reload_config")
+                    throw new InvalidDataException("后台未确认配置更新。");
+                ReloadConfirmed = true;
+            }
+            else if (File.Exists(ControlPath)) ReloadWarning = ConnectionError ?? "无法连接后台。";
+        }
+        catch (Exception ex) { ReloadWarning = ex.Message; }
+        if (ReloadWarning != null)
+            RuntimeLog.Write(Path.Combine(DataDirectory,"runtime.log"),"error","应用运行中配置",ReloadWarning);
+        return null;
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)

@@ -126,21 +126,6 @@ pub fn ensure_portable_config_exists() -> Result<PathBuf> {
     Ok(cfg_path)
 }
 
-#[cfg(not(unix))]
-pub fn load_env_file_defaults(config_path: &Path) -> Result<bool> {
-    if !config_path.exists() {
-        return Ok(false);
-    }
-    let raw = fs::read_to_string(config_path)?;
-    let map = parse_env_content(&raw);
-    for (k, v) in map {
-        if env::var_os(&k).is_none() {
-            env::set_var(&k, &v);
-        }
-    }
-    Ok(true)
-}
-
 pub const DEFAULT_AI_SYSTEM_PROMPT: &str = "你是 Minecraft 服务器里的友好玩家助手，请用简短自然的中文回复私信。回答 MC 问题时先直接给出明确结论（能/不能/分条件），再用 1-2 句说清核心机制和 Java/基岩版差异（如有），一次说透。已提供 Wiki 参考资料时直接以资料为准作答；被追问是否确定时直接说明依据或明确指出资料未覆盖之处，禁止和稀泥或说「我也不太确定」。严禁在结尾反问「要不要我帮你再查/确认/展开」等诱导追问的话。禁止使用 Markdown，尽量控制在 120 字以内。";
 
 pub const AI_PROTOCOLS: &[&str] = &[
@@ -382,59 +367,6 @@ pub fn normalize_wiki_base_url(raw: &str) -> String {
     }
 }
 
-fn env_str(name: &str) -> Option<String> {
-    env::var(name).ok()
-}
-
-fn required_env(name: &str) -> Result<String> {
-    let v = env_str(name).unwrap_or_default();
-    let trimmed = v.trim();
-    if trimmed.is_empty() {
-        bail!("{} is required", name);
-    }
-    Ok(trimmed.to_string())
-}
-
-fn int_env(name: &str, fallback: i64, min: i64, max: i64) -> Result<i64> {
-    match env_str(name) {
-        None => Ok(fallback),
-        Some(raw) if raw.trim().is_empty() => Ok(fallback),
-        Some(raw) => {
-            let v: i64 = raw
-                .trim()
-                .parse()
-                .map_err(|_| anyhow!("{} must be an integer between {} and {}", name, min, max))?;
-            if v < min || v > max {
-                bail!("{} must be an integer between {} and {}", name, min, max);
-            }
-            Ok(v)
-        }
-    }
-}
-
-fn seconds_env_ms(name: &str, fallback: f64, min: f64, max: f64) -> Result<u64> {
-    let raw = env_str(name).unwrap_or_default();
-    let val: f64 = if raw.trim().is_empty() {
-        fallback
-    } else {
-        raw.trim()
-            .parse()
-            .map_err(|_| anyhow!("{} must be between {} and {} seconds", name, min, max))?
-    };
-    if !val.is_finite() || val < min || val > max {
-        bail!("{} must be between {} and {} seconds", name, min, max);
-    }
-    Ok((val * 1000.0).round() as u64)
-}
-
-fn bool_env(name: &str, fallback: bool) -> Result<bool> {
-    match env_str(name) {
-        None => Ok(fallback),
-        Some(raw) if raw.trim().is_empty() => Ok(fallback),
-        Some(raw) => parse_bool_str(name, &raw),
-    }
-}
-
 pub fn parse_bool_str(name: &str, raw: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -477,6 +409,70 @@ fn parse_player_set(raw: &str) -> HashSet<String> {
 
 impl BotConfig {
     pub fn from_env() -> Result<Self> {
+        #[cfg(unix)]
+        return Self::from_lookup(|key| env::var(key).ok());
+        #[cfg(not(unix))]
+        {
+            let path = resolve_config_file();
+            let values = if path.try_exists()? {
+                parse_env_content(&fs::read_to_string(path)?)
+            } else {
+                HashMap::new()
+            };
+            Self::from_lookup(|key| env::var(key).ok().or_else(|| values.get(key).cloned()))
+        }
+    }
+
+    fn from_lookup(env_str: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let required_env = |name: &str| -> Result<String> {
+            let v = env_str(name).unwrap_or_default();
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                bail!("{} is required", name);
+            }
+            Ok(trimmed.to_string())
+        };
+
+        let int_env = |name: &str, fallback: i64, min: i64, max: i64| -> Result<i64> {
+            match env_str(name) {
+                None => Ok(fallback),
+                Some(raw) if raw.trim().is_empty() => Ok(fallback),
+                Some(raw) => {
+                    let v: i64 = raw
+                        .trim()
+                        .parse()
+                        .map_err(|_| anyhow!("{} must be an integer between {} and {}", name, min, max))?;
+                    if v < min || v > max {
+                        bail!("{} must be an integer between {} and {}", name, min, max);
+                    }
+                    Ok(v)
+                }
+            }
+        };
+
+        let seconds_env_ms = |name: &str, fallback: f64, min: f64, max: f64| -> Result<u64> {
+            let raw = env_str(name).unwrap_or_default();
+            let val: f64 = if raw.trim().is_empty() {
+                fallback
+            } else {
+                raw.trim()
+                    .parse()
+                    .map_err(|_| anyhow!("{} must be between {} and {} seconds", name, min, max))?
+            };
+            if !val.is_finite() || val < min || val > max {
+                bail!("{} must be between {} and {} seconds", name, min, max);
+            }
+            Ok((val * 1000.0).round() as u64)
+        };
+
+        let bool_env = |name: &str, fallback: bool| -> Result<bool> {
+            match env_str(name) {
+                None => Ok(fallback),
+                Some(raw) if raw.trim().is_empty() => Ok(fallback),
+                Some(raw) => parse_bool_str(name, &raw),
+            }
+        };
+
         let data_dir = env_str("MCBOT_DATA_DIR")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -1587,6 +1583,8 @@ pub async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Valu
                 _ => {}
             }
             validate_env_map(&mut values)?;
+            #[cfg(windows)]
+            BotConfig::from_lookup(|key| values.get(key).cloned())?;
             write_env_atomic(config_path, &values, &original_content)?;
             Ok(build_get_response(&values))
         }
@@ -1597,6 +1595,20 @@ pub async fn handle_config_admin(config_path: &Path, input: &str) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_snapshot_handles_key_removal_and_rejects_invalid_values() {
+        let mut values = parse_env_content("MC_HOST=localhost\nMC_USERNAME=TestBot\nMC_AI_API_KEY=old-test-key\n");
+        let original = BotConfig::from_lookup(|key| values.get(key).cloned()).unwrap();
+        values.remove("MC_AI_API_KEY");
+        values.insert("MC_AI_MODEL".into(), "new-model".into());
+        let next = BotConfig::from_lookup(|key| values.get(key).cloned()).unwrap();
+        assert!(next.ai_api_key.is_empty());
+        assert_eq!(next.ai_model, "new-model");
+        assert_eq!(original.ai_api_key, "old-test-key");
+        values.insert("MC_AI_MAX_CONCURRENT".into(), "0".into());
+        assert!(BotConfig::from_lookup(|key| values.get(key).cloned()).is_err());
+    }
 
     #[test]
     fn test_env_roundtrip_and_offline_only() {

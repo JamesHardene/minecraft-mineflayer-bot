@@ -42,7 +42,7 @@ public sealed class SettingsPage : UserControl
     public SettingsPage(string page,string subtitle)
     {
         var body=Ui.PageBody(page,subtitle);
-        var saved=Ui.Text(page=="配置"?"更改保存到 Rust 后端配置文件。运行中的机器人需重启后读取新配置。":"更改保存到 Rust 后端配置文件。API 密钥输入后点击保存密钥。","CaptionTextBlockStyle",true);
+        var saved=Ui.Text(page=="配置"?"服务器地址、端口、版本和登录信息在重启机器人后生效。其他设置可在运行中修改。":"新请求使用保存后的设置。输入 API 密钥后，请点击“保存密钥”。","CaptionTextBlockStyle",true);
         body.Children.Add(saved);
         foreach(var group in Schema.All.Where(s=>s.Page==page).GroupBy(s=>s.Group))
         {
@@ -190,8 +190,7 @@ public sealed class SettingsPage : UserControl
                 if(result==null)
                 {
                     password.Password="";
-                    var note=App.Session.Running?"重启机器人后生效。":"";
-                    App.Main.ShowSettingsNotice(true,$"{title}已{(remove?"清除":"保存")}。{note}",title);
+                    NotifySaved(login?"MC_LOGIN_PASSWORD":"MC_AI_API_KEY",title,remove?"清除":"保存");
                 }
                 else App.Main.ShowSettingsNotice(false,result,title);
                 return result;
@@ -211,6 +210,25 @@ public sealed class SettingsPage : UserControl
         Refresh();
         return Ui.Row(title,detail,controls,"\uE72E");
     }
+    private static void NotifySaved(string key,string title,string action)
+    {
+        var message=$"{title}已{action}。";
+        var backend=App.Backend;
+        if(BackendService.RequiresRestart(key))
+        {
+            if(App.Session.Running)message+="重启机器人后生效。";
+        }
+        else if(backend?.ReloadWarning is {} warning)
+        {
+            App.Main.ShowSettingsNotice(false,message+"未确认生效，"+warning,title);
+            return;
+        }
+        else if(backend?.ReloadConfirmed==true)
+            message="已应用";
+        else if(App.Session.Running)message+="尚未收到后台确认。";
+        App.Main.ShowSettingsNotice(true,message,title);
+    }
+
     private UIElement BuildSetting(Setting setting)
     {
         var error=Ui.Text("","CaptionTextBlockStyle"); error.Visibility=Visibility.Collapsed;
@@ -249,8 +267,7 @@ public sealed class SettingsPage : UserControl
             }
             else if(previous!=App.Settings.Get(setting.Key))
             {
-                var note=setting.Key=="MC_SERVER_NAME"?"主页标题已更新。":App.Session.Running?"运行中的机器人需重启后读取此项。":"";
-                App.Main.ShowSettingsNotice(true,$"{setting.Name}已保存。{note}",setting.Name);
+                NotifySaved(setting.Key,setting.Name,"保存");
             }
             return message;
         }

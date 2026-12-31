@@ -151,6 +151,33 @@ internal static class BackendTests
                 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 using var peer=await local.AcceptTcpClientAsync(deadline.Token);
                 check("Rust connecting status allows stop, blocks chat",!live.CanSend&&live.SwitchOn&&live.Status!="正在启动…");
+                var pid=live.LiveStatus!.Value.GetProperty("processPid").GetInt32();
+                var applied=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Observe(JsonElement status)
+                {
+                    if(status.GetProperty("autoReconnect").ValueKind==JsonValueKind.False)
+                        applied.TrySetResult(status);
+                }
+                backend.StatusReceived+=Observe;
+                var change=new Dictionary<string,string>{
+                    ["MC_AUTO_RECONNECT"]="false",["MC_STATUS_INTERVAL_SECONDS"]="1",
+                    ["MC_AI_MODEL"]="local-test",["MC_AI_MAX_CONCURRENT"]="1",
+                    ["MC_ANTIAFK"]="false",["MC_STOP_ON_KICK"]="false"
+                };
+                var result=await backend.SaveConfigurationAsync(change,apiKey:"dummy-live-key");
+                check("Running daemon acknowledges reload",result==null&&backend.ReloadConfirmed&&backend.ReloadWarning==null);
+                var snapshot=await applied.Task.WaitAsync(deadline.Token);
+                backend.StatusReceived-=Observe;
+                check("Live reconnect policy changes without replacing the session",
+                    !snapshot.GetProperty("stopOnKick").GetBoolean()&&snapshot.GetProperty("processPid").GetInt32()==pid&&
+                    !local.Pending()&&live.SwitchOn);
+                check("Clear live API key",await backend.SaveConfigurationAsync(new Dictionary<string,string>(),apiKey:"")==null
+                    &&backend.ReloadConfirmed&&!backend.AiApiKeyConfigured);
+                check("Connection changes stay pending",await backend.SaveConfigurationAsync(new Dictionary<string,string>{{"MC_PORT","25566"}})==null
+                    &&!backend.ReloadConfirmed);
+                check("Later hot save preserves active port",await backend.SaveConfigurationAsync(new Dictionary<string,string>{{"MC_AI_MODEL","another-model"}})==null
+                    &&backend.ReloadConfirmed&&live.LiveStatus!.Value.GetProperty("port").GetInt32()==localPort&&!local.Pending());
+                if(await backend.SaveConfigurationAsync(localSettings) is {} restoreError)throw new Exception(restoreError);
                 var runtimeLog=Path.Combine(backend.DataDirectory,"runtime.log");
                 check("Desktop Rust backend writes readable runtime events",File.Exists(runtimeLog)&&File.ReadAllText(runtimeLog).Contains("[后台] 正在连接服务器"));
             }
@@ -178,14 +205,19 @@ internal static class BackendTests
             {
                 var options=new Dictionary<string,string>{
                     ["MC_VERSION"]="1.21.11",["MC_RECONNECT_INITIAL_SECONDS"]="1",["MC_RECONNECT_JITTER_SECONDS"]="0",
-                    ["MC_AUTO_RECONNECT"]=automatic?"true":"false",["MC_STOP_ON_KICK"]=stopOnKick?"true":"false"
+                    ["MC_AUTO_RECONNECT"]=automatic?"true":"false",["MC_STOP_ON_KICK"]="false"
                 };
                 if(await backend.SaveConfigurationAsync(options) is {} problem)throw new Exception(problem);
                 notices.Clear();
                 try
                 {
                     var launch=live.SetOnlineAsync(true);
-                    if(stopOnKick)await launch; // exercise a subscribed client as well as fast rejection
+                    if(stopOnKick)
+                    {
+                        await launch;
+                        var update=await backend.SaveConfigurationAsync(new Dictionary<string,string>{{"MC_STOP_ON_KICK","true"}});
+                        check("Live kick policy acknowledged before server rejection",update==null&&backend.ReloadConfirmed);
+                    }
                     await RejectLoginAsync();
                     await launch;
                     if(stopOnKick||!automatic)

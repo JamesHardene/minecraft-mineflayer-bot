@@ -30,7 +30,7 @@ public static class Schema
         new("MC_LOGIN_COMMAND", "登录命令", "登录时使用的命令前缀", "/l", "配置", "登录", "command", MaxLength:64),
         new("MC_LOGIN_DELAY_SECONDS", "登录延迟", "连接后等待的秒数", "3", "配置", "登录", "number", 0,60),
         new("MC_AUTO_RECONNECT", "自动重连", "连接中断后自动尝试重新连接", "true", "配置", "运行", "toggle"),
-        new("MC_ANTIAFK", "防挂机", "定期执行保持活跃的动作", "true", "配置", "运行", "toggle"),
+        new("MC_ANTIAFK", "防挂机", "开启物理模拟后，定期转动视角以保持活跃", "true", "配置", "运行", "toggle"),
         new("MC_STOP_ON_KICK", "被踢出后停止重连", "被踢出时退出机器人后台，需手动打开", "true", "配置", "运行", "toggle"),
         new("MC_RECONNECT_INITIAL_SECONDS", "初始重连间隔", "首次重连前等待的秒数", "5", "配置", "高级配置", "number",1,3600),
         new("MC_RECONNECT_MAX_SECONDS", "最大重连间隔", "退避等待时间的上限，单位秒", "300", "配置", "高级配置", "number",5,86400),
