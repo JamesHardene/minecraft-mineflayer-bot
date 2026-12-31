@@ -1,6 +1,6 @@
 [package]
 name = "mcbot"
-version = "2.0.5"
+version = "2.0.7"
 edition = "2021"
 description = "High-performance offline-only Minecraft idle bot (protocol 770-775) with AI whisper replies and zh.minecraft.wiki lookup"
 
