@@ -12,6 +12,9 @@ permissions:
 jobs:
   desktop:
     uses: ./.github/workflows/windows.yml
+    secrets:
+      WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+      WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
     with:
       skip-linux: true
 

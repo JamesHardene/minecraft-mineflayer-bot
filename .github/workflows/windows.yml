@@ -7,6 +7,11 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    secrets:
+      WINDOWS_SIGNING_CERT_BASE64:
+        required: true
+      WINDOWS_SIGNING_CERT_PASSWORD:
+        required: true
     inputs:
       skip-linux:
         description: Skip the Linux backend regression when the change is Windows-only.
@@ -49,6 +54,7 @@ jobs:
       - name: Build full self-contained executable and test desktop integration
         run: ./build-winui.ps1 -Full -Test
       - name: Sign Windows executable
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
@@ -59,16 +65,20 @@ jobs:
             throw 'Windows signing secrets are not configured.'
           }
           $pfx = Join-Path $env:RUNNER_TEMP 'mcbot-signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64))
           $signtool = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\signtool.exe') -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (!$signtool) { throw 'signtool.exe was not found on the Windows runner.' }
-          & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr 'http://timestamp.digicert.com' /td SHA256 $exe
-          if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed.' }
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64))
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr 'http://timestamp.digicert.com' /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed.' }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
           $signature = Get-AuthenticodeSignature -LiteralPath $exe
           if (!$signature.SignerCertificate) { throw 'The executable has no embedded Authenticode signature after signing.' }
           Write-Output "Signed $exe with $($signature.SignerCertificate.Subject)"
-          Remove-Item -LiteralPath $pfx -Force
+          if (!$signature.TimeStamperCertificate) { throw 'Missing signing timestamp.' }
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
