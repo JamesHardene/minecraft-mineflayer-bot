@@ -208,7 +208,8 @@ public sealed partial class MainWindow
             check("Chat console displays colored Minecraft spans and an interactive link",rendered?.Blocks.OfType<Paragraph>().SelectMany(paragraph=>paragraph.Inlines).OfType<Hyperlink>().Any()==true&&
                 rendered.Blocks.OfType<Paragraph>().SelectMany(paragraph=>paragraph.Inlines).OfType<Run>().Any(run=>run.Foreground is SolidColorBrush brush&&brush.Color!=Windows.UI.Color.FromArgb(255,212,212,212)),null);
             chat.ShowHistoryForVerification();
-            check("History uses a rounded opaque surface",Descendants(chat).OfType<SplitView>().Single().Pane is Border { Background:SolidColorBrush{Color.A:255,Opacity:1},CornerRadius.TopLeft:>0 },null);
+            check("History uses a flush opaque surface",Descendants(chat).OfType<SplitView>().Single().Pane is Border { Background:SolidColorBrush{Color.A:255,Opacity:1},CornerRadius.TopLeft:0 },null);
+            chat.SetHistoryPaneForVerification(false);
             check("Chat messages contain no avatars",!Descendants(chat).OfType<PersonPicture>().Any(),null);
             check("Chat does not repeat server labels",!Descendants(chat).OfType<TextBlock>().Any(text=>text.Text==fixture.Host||text.Text=="青屿生存服"),null);
             var beforeClick=App.Session.Messages.Count;
@@ -223,14 +224,25 @@ public sealed partial class MainWindow
             check("Notification finishes at bottom right",SettingsNotice.IsOpen&&
                 (SettingsNotice.RenderTransform is not TranslateTransform shift || Math.Abs(shift.X)<1),null);
             SettingsNotice.IsOpen=false;
+            for(var i=0;i<60;i++)App.Session.Messages.Add(new("server",$"滚动验证 {i}",DateTimeOffset.Now,false));
+            await Task.Delay(350);
+            chat.ScrollUpForVerification();await Task.Delay(200);
+            check("Latest appears after scrolling one line without incoming messages",chat.LatestVisibleForVerification,null);
+            chat.LatestForVerification();await Task.Delay(200);
+            check("Latest hides at live bottom",!chat.LatestVisibleForVerification&&chat.LastMessageHasLayout,null);
+            var liveWidth=JsonSerializer.SerializeToElement(chat.HistoryVerificationStatus).GetProperty("messageWidth").GetDouble();
             chat.ShowHistoryForVerification();
             var today=DateTime.Today;
             chat.SetHistoryFiltersForVerification(today,TimeSpan.Zero,today,new TimeSpan(23,59,0),historyQueryToken);
             check("History UI combines time range and content keyword",chat.HistoryResultCount==1,null);
             chat.JumpForVerification();await Task.Delay(200);
             check("Locate a search result in the unfiltered conversation",chat.LocatedForVerification,null);
-            chat.ShowHistoryForVerification(false);
+            check("Latest visible at history result",chat.LatestVisibleForVerification,null);
+            chat.LatestForVerification();await Task.Delay(300);
+            check("Latest restores live chat",!chat.HistoryModeForVerification&&!chat.LatestVisibleForVerification&&chat.LastMessageHasLayout,null);
             chat.ShowHistoryForVerification();
+            await Task.Delay(350);
+            check("Overlay preserves chat width",Math.Abs(JsonSerializer.SerializeToElement(chat.HistoryVerificationStatus).GetProperty("messageWidth").GetDouble()-liveWidth)<1,null);
             chat.SetHistoryFiltersForVerification(null,TimeSpan.Zero,null,TimeSpan.Zero,"no-match-"+Guid.NewGuid().ToString("N"));
             check("History UI displays empty result",chat.HistoryResultCount==0,null);
             chat.SetHistoryFiltersForVerification(null,TimeSpan.Zero,null,new TimeSpan(23,59,0),null);
@@ -244,13 +256,28 @@ public sealed partial class MainWindow
                 var status=chat.HistoryVerificationStatus;
                 var data=JsonSerializer.SerializeToElement(status);
                 check($"History pane opens on right {width}",data.GetProperty("paneOpen").GetBoolean()&&data.GetProperty("panePlacement").GetString()=="Right",null);
-                check($"History overlays without shrinking messages {width}",data.GetProperty("paneMode").GetString()=="Overlay"&&Math.Abs(data.GetProperty("splitWidth").GetDouble()-data.GetProperty("messageWidth").GetDouble())<5,null);
+                check($"History overlays full page at right edge {width}",data.GetProperty("paneMode").GetString()=="Overlay"&&chat.HistoryFitsPageForVerification,null);
                 check($"Search results visible {width}",data.GetProperty("resultsHeight").GetDouble()>60,null);
                 check($"History results retain visible space {width}x{height}",data.GetProperty("messageHeight").GetDouble()>80,null);
                 check($"History filters remain reachable {width}x{height}",data.GetProperty("filtersHeight").GetDouble()>0,null);
                 check($"History time controls fit pane {width}",data.GetProperty("fromTimeWidth").GetDouble()<=data.GetProperty("filtersViewportWidth").GetDouble()+1&&data.GetProperty("untilTimeWidth").GetDouble()<=data.GetProperty("filtersViewportWidth").GetDouble()+1,null);
                 measurements.Add(new{width,height,status});
                 await SaveOwnWindowAsync(Path.Combine(directory,$"history-{width}x{height}.png"));
+                if(width!=600)
+                {
+                    var time=Descendants(chat).OfType<Button>().Single(b=>AutomationProperties.GetName(b)=="历史结束时间");
+                    time.Flyout.ShowAt(time);
+                    try
+                    {
+                        await Task.Delay(400);
+                        var highlight=VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot)
+                            .SelectMany(p=>Descendants(p.Child)).OfType<Grid>().FirstOrDefault(g=>g.Name=="HighlightRect");
+                        var color=(highlight?.Background as SolidColorBrush)?.Color;
+                        check($"Time selection follows theme {Root.ActualTheme}",color is {} c && c.R==c.G && c.G==c.B &&
+                            (Root.ActualTheme==ElementTheme.Dark?c.R<128:c.R>128),color?.ToString());
+                    }
+                    finally{time.Flyout.Hide();await Task.Delay(250);}
+                }
             }
             chat.SetHistoryPaneForVerification(false);await Task.Delay(200);
             check("History pane can collapse",!JsonSerializer.SerializeToElement(chat.HistoryVerificationStatus).GetProperty("paneOpen").GetBoolean(),null);

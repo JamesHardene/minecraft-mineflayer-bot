@@ -90,6 +90,19 @@ public sealed partial class ChatPage : Page
     internal ChatInputState InputStateForVerification => inputState;
     internal string InputTextForVerification => input.Text;
     internal bool HistoryModeForVerification => historyMode;
+    internal bool LatestVisibleForVerification=>latestButton.Visibility==Visibility.Visible;
+    internal void LatestForVerification()=>GoToLatest();
+    internal void ScrollUpForVerification()=>listScroll?.ChangeView(null,listScroll.ScrollableHeight-20,null,true);
+    internal bool HistoryFitsPageForVerification
+    {
+        get
+        {
+            var origin=historyPanel.TransformToVisual(this).TransformPoint(default);
+            return Math.Abs(origin.Y)<1&&Math.Abs(historyPanel.ActualHeight-ActualHeight)<1
+                &&Math.Abs(origin.X+historyPanel.ActualWidth-ActualWidth)<2
+                &&Math.Abs(historyPanel.ActualWidth-Math.Min(384,ActualWidth))<2;
+        }
+    }
     internal void ClearInputForVerification(){input.Text="";notice.IsOpen=false;}
     internal void SetHistoryFiltersForVerification(DateTime? first,TimeSpan firstTime,DateTime? last,TimeSpan lastTime,string? word)
     {
@@ -152,7 +165,7 @@ public sealed partial class ChatPage : Page
         Grid.SetColumn(headerActions,1);titleRow.Children.Add(headerActions);
         header.Children.Add(titleRow);header.Children.Add(sessionStatus);header.Children.Add(notice);root.Children.Add(header);
         var chatBody=new Grid{RowSpacing=10};chatBody.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});chatBody.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        historySplit.Content=chatBody;Grid.SetRow(historySplit,1);root.Children.Add(historySplit);
+        Grid.SetRow(chatBody,1);root.Children.Add(chatBody);
 
         messages=new ListView{ItemsSource=App.Session.Messages,SelectionMode=ListViewSelectionMode.None,IsItemClickEnabled=false,HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(12),ItemTemplate=LogTemplate(),RequestedTheme=ElementTheme.Dark};
         messages.ItemContainerStyle=(Style)XamlReader.Load("""
@@ -254,13 +267,7 @@ public sealed partial class ChatPage : Page
         historySplit.DisplayMode=SplitViewDisplayMode.Overlay;
         void ArrangePane()
         {
-            // Keep a usable dense-results width while letting the pane reach
-            // the right edge and the full height of the content area.
-            // The history surface is an overlay, so it can use the available
-            // right-side workspace without pushing the live chat out of view.
-            // Keep a usable minimum for the date controls, then let it grow
-            // with the window instead of capping it at a fixed pixel width.
-            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(560,historySplit.ActualWidth*.68));
+            var paneLength=Math.Min(historySplit.ActualWidth,384);
             if(Math.Abs(historySplit.OpenPaneLength-paneLength)>0.5)historySplit.OpenPaneLength=paneLength;
             if(historyScroll.MaxHeight!=double.PositiveInfinity)historyScroll.MaxHeight=double.PositiveInfinity;
         }
@@ -281,7 +288,10 @@ public sealed partial class ChatPage : Page
         row.Children.Add(input);Grid.SetColumn(send,1);send.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(send);
         row.Tag=new VerticalAlignmentGroup("聊天输入与发送",[input,send]);composer.Children.Add(row);
         composer.Children.Add(Ui.Text("Enter 发送 · 每条消息为单行 · 最多 256 字符","CaptionTextBlockStyle",true));
-        Grid.SetRow(composer,1);chatBody.Children.Add(composer);Content=Ui.PageCanvas(root,new Thickness(36,24,36,28));
+        Grid.SetRow(composer,1);chatBody.Children.Add(composer);
+        // Only the conversation is inset. The drawer owns the full page edge.
+        historySplit.Content=Ui.PageCanvas(root,new Thickness(36,24,36,28));
+        Content=historySplit;
         AutomationProperties.SetName(input,"消息输入框");AutomationProperties.SetName(keyword,"历史消息内容关键字");AutomationProperties.SetName(messages,"Minecraft 控制台聊天日志");
         AutomationProperties.SetName(fromDate,"历史开始日期");AutomationProperties.SetName(fromTime,"历史开始时间");AutomationProperties.SetName(untilDate,"历史结束日期");AutomationProperties.SetName(untilTime,"历史结束时间");
         AutomationProperties.SetLiveSetting(resultStatus,AutomationLiveSetting.Polite);
@@ -328,7 +338,7 @@ public sealed partial class ChatPage : Page
         App.Session.Messages.CollectionChanged+=(_,args)=>
         {
             if(historyMode||!IsLoaded||args.NewItems==null)return;
-            if(!atBottom){latestButton.Visibility=Visibility.Visible;return;}
+            if(!atBottom)return;
             if(!scrollQueued)scrollQueued=queue.TryEnqueue(()=>
             {
                 scrollQueued=false;
@@ -340,7 +350,11 @@ public sealed partial class ChatPage : Page
             if(listScroll==null)
             {
                 listScroll=FindScroll(messages);
-                if(listScroll!=null)listScroll.ViewChanged+=(_,_)=>{HideHint();atBottom=listScroll.VerticalOffset+listScroll.ViewportHeight>=listScroll.ExtentHeight-32;if(atBottom&&!historyMode)latestButton.Visibility=Visibility.Collapsed;};
+                if(listScroll!=null)
+                {
+                    listScroll.ViewChanged+=(_,_)=>{HideHint();UpdateLatestButton();};
+                    listScroll.SizeChanged+=(_,_)=>UpdateLatestButton();
+                }
             }
             if(!historyMode)DispatcherQueue.TryEnqueue(ScrollToBottom);
             Refresh();RefreshPersistenceWarning();
@@ -502,7 +516,7 @@ public sealed partial class ChatPage : Page
             return;
         }
         if(!historyMode)return;
-        historyMode=false;jumpId=null;
+        historyMode=false;jumpId=null;atBottom=true;
         composer.Visibility=Visibility.Visible;latestButton.Visibility=Visibility.Collapsed;
         messages.ItemsSource=App.Session.Messages;
         inputState.Reset();Refresh();RefreshPersistenceWarning();
@@ -605,6 +619,14 @@ public sealed partial class ChatPage : Page
         }
         else RefreshPersistenceWarning();
     }
+    private void UpdateLatestButton()
+    {
+        if(historyMode||listScroll==null)return;
+        var bottom=listScroll.ScrollableHeight-listScroll.VerticalOffset<=0.5;
+        if(bottom==atBottom)return;
+        atBottom=bottom;
+        latestButton.Visibility=bottom?Visibility.Collapsed:Visibility.Visible;
+    }
     private void ScrollToBottom()
     {
         if(historyMode)return;
@@ -613,18 +635,8 @@ public sealed partial class ChatPage : Page
     }
     private void GoToLatest()
     {
-        // Leaving a located historical message reuses the existing ListView
-        // and ItemsSource. No new page, handlers, or message copies are made.
-        if(historyMode)
-        {
-            historyMode=false;
-            jumpId=null;
-            composer.Visibility=Visibility.Visible;
-            messages.ItemsSource=App.Session.Messages;
-            inputState.Reset();
-            Refresh();
-        }
-        ScrollToBottom();
+        if(historyMode)ShowHistory(false);
+        else ScrollToBottom();
     }
     private static ScrollViewer? FindScroll(DependencyObject root)
     {

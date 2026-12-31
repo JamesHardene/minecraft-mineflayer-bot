@@ -6,6 +6,19 @@
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+                <ResourceDictionary>
+                    <ResourceDictionary.ThemeDictionaries>
+                        <ResourceDictionary x:Key="Dark">
+                            <SolidColorBrush x:Key="TimePickerFlyoutPresenterHighlightFill" Color="#484848"/>
+                            <Color x:Key="TimePickerFlyoutPresenterHighlightForegroundColor">#FFFFFFFF</Color>
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Light">
+                            <SolidColorBrush x:Key="TimePickerFlyoutPresenterHighlightFill" Color="#E0E0E0"/>
+                            <Color x:Key="TimePickerFlyoutPresenterHighlightForegroundColor">#FF191919</Color>
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="HighContrast"/>
+                    </ResourceDictionary.ThemeDictionaries>
+                </ResourceDictionary>
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>

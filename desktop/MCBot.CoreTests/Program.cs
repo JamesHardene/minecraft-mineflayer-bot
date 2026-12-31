@@ -83,8 +83,8 @@ async Task TestUpdate(string name,HttpStatusCode status,string json,string expec
     var client=new HttpClient(new FakeHandler(_=>Task.FromResult(new HttpResponseMessage(status){Content=new StringContent(json,Encoding.UTF8,"application/json")})));
     var result=await new UpdateService(client).CheckAsync();Check(name,result.Code==expected);
 }
-await TestUpdate("Update available",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.10\"}","available");
-await TestUpdate("Already latest",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.9\"}","current");
+await TestUpdate("Update available",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.11\"}","available");
+await TestUpdate("Already latest",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.10\"}","current");
 await TestUpdate("Older release",HttpStatusCode.OK,"{\"tag_name\":\"v1.9.9\"}","current");
 await TestUpdate("No release",HttpStatusCode.NotFound,"{}","no-release");
 await TestUpdate("Forbidden without quota evidence",HttpStatusCode.Forbidden,"{}","forbidden");
@@ -94,9 +94,9 @@ var redirected=new UpdateService(new HttpClient(new FakeHandler(req=>{
     calls++;
     Check("Page before API",req.RequestUri!.AbsoluteUri==UpdateService.LatestPage);
     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found){
-            Headers={Location=new Uri(UpdateService.Repository+"/releases/tag/v2.0.10")}});
+            Headers={Location=new Uri(UpdateService.Repository+"/releases/tag/v2.0.11")}});
 })),clock);
-Check("Redirect detects update",(await redirected.CheckAsync()).Version=="v2.0.10");
+Check("Redirect detects update",(await redirected.CheckAsync()).Version=="v2.0.11");
 Check("Cached success",(await redirected.CheckAsync()).Message.Contains("缓存")&&calls==1);
 clock.Advance();
 Check("Cache expires",(await redirected.CheckAsync()).Code=="available"&&calls==2);
@@ -108,7 +108,7 @@ var fallback=new UpdateService(new HttpClient(new FakeHandler(req=>{
     apiCalls++;
     var res=new HttpResponseMessage(HttpStatusCode.Forbidden);
     if(apiCalls==1)res.Headers.Add("X-RateLimit-Remaining","0");
-    else {res.StatusCode=HttpStatusCode.OK;res.Content=new StringContent("{\"tag_name\":\"v2.0.9\"}");}
+    else {res.StatusCode=HttpStatusCode.OK;res.Content=new StringContent("{\"tag_name\":\"v2.0.10\"}");}
     return Task.FromResult(res);
 })));
 Check("Foreign redirect ignored and quota reported",(await fallback.CheckAsync()).Code=="rate-limited");

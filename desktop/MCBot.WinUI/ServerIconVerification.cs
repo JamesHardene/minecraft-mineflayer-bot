@@ -44,7 +44,8 @@ public sealed partial class MainWindow
                         icons.Length==0 && powers.Length==1 && powers[0].LeadingIcon?.Glyph=="\uE7E8",null);
                     continue;
                 }
-                check($"One Fluent Server icon {theme} {page}",icons.Length==1,null);
+                check($"About shows MCBot without a server icon {theme}",icons.Length==0&&
+                    Descendants(ContentFrame).OfType<TextBlock>().Any(text=>text.Text=="MCBot"),null);
                 foreach(var icon in icons)
                 {
                     if(VisualTreeHelper.GetParent(icon) is not Border card)

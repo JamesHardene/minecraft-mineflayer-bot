@@ -46,6 +46,7 @@ public sealed partial class MainWindow
                 var page=(Page)ContentFrame.Content;
                 var content=page.Content;
                 if(content is UserControl user) content=user.Content;
+                if(content is SplitView split) content=split.Content;
                 var body=content is ScrollViewer scroll?(FrameworkElement)scroll.Content:(FrameworkElement)content;
                 // With an outer page canvas, measure its constrained inner content.
                 if(body is Grid{Tag:"PageCanvas"} canvas) body=(FrameworkElement)canvas.Children[0];
