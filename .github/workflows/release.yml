@@ -12,6 +12,8 @@ permissions:
 jobs:
   desktop:
     uses: ./.github/workflows/windows.yml
+    with:
+      skip-linux: true
 
   release:
     needs: desktop

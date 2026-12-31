@@ -7,6 +7,12 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      skip-linux:
+        description: Skip the Linux backend regression when the change is Windows-only.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +20,7 @@ permissions:
 jobs:
   linux:
     name: Linux backend regression
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !contains(github.event.head_commit.message, '[windows-only]')
+    if: ${{ !inputs.skip-linux && (github.event_name != 'push' || github.ref != 'refs/heads/main' || !contains(github.event.head_commit.message, '[windows-only]')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
