@@ -12,7 +12,8 @@ public sealed record MinecraftChatStyle(string? Color = null, bool Bold = false,
 public sealed record MinecraftChatClickEvent(string Action, string Value);
 
 public sealed record MinecraftChatSpan(string Text, MinecraftChatStyle Style,
-    MinecraftChatClickEvent? ClickEvent = null, string? HoverText = null);
+    MinecraftChatClickEvent? ClickEvent = null, string? HoverText = null,
+    MinecraftChatDocument? HoverDocument = null);
 
 public sealed record MinecraftChatDocument(IReadOnlyList<MinecraftChatSpan> Spans, bool IsTruncated = false)
 {
@@ -94,13 +95,14 @@ public static class MinecraftChatParser
     }
 
     private sealed record Context(MinecraftChatStyle Style, MinecraftChatClickEvent? ClickEvent = null,
-        string? HoverText = null);
+        string? HoverText = null, MinecraftChatDocument? HoverDocument = null);
 
     private sealed class Sink(Reader owner, int maximumLength)
     {
         private int length;
         private bool stopped;
         public List<MinecraftChatSpan> Spans { get; } = [];
+        public bool Truncated => stopped || length >= maximumLength || owner.Truncated;
         public bool Full => stopped || length >= maximumLength || Spans.Count >= owner.Limits.Spans || owner.TextRemaining == 0;
 
         public void Append(string text, Context context)
@@ -114,7 +116,7 @@ public static class MinecraftChatParser
             if (count != text.Length) { owner.Truncated = true; stopped = true; }
             if (count == 0) return;
             var value = count == text.Length ? text : text[..count];
-            Spans.Add(new(value, context.Style, context.ClickEvent, context.HoverText));
+            Spans.Add(new(value, context.Style, context.ClickEvent, context.HoverText, context.HoverDocument));
             length += count;
             owner.TextRemaining -= count;
         }
@@ -220,7 +222,7 @@ public static class MinecraftChatParser
             }
             if (Property(element, "hoverEvent", "hover_event", out var hover))
             {
-                if (hover.ValueKind == JsonValueKind.Null) context = context with { HoverText = null };
+                if (hover.ValueKind == JsonValueKind.Null) context = context with { HoverText = null, HoverDocument = null };
                 else if (hover.ValueKind == JsonValueKind.Object && String(hover, "action") == "show_text" &&
                     (hover.TryGetProperty("contents", out var content) || hover.TryGetProperty("value", out content)))
                 {
@@ -228,7 +230,12 @@ public static class MinecraftChatParser
                     // Tooltips are plain text. Nested click/hover descriptors
                     // have no meaning here and are not recursively expanded.
                     Read(content, new(context.Style), depth + 1, sink, allowEvents: false);
-                    context = context with { HoverText = string.Concat(sink.Spans.Select(span => span.Text)) };
+                    var document = new MinecraftChatDocument(sink.Spans.AsReadOnly(), sink.Truncated);
+                    context = context with
+                    {
+                        HoverText = document.PlainText,
+                        HoverDocument = document
+                    };
                 }
             }
             return context;

@@ -21,13 +21,13 @@ public sealed partial class ChatPage : Page
     private sealed class LogLineState
     {
         public object? Item;
-        public readonly List<(Inline Element,string Text)> HoverSpans=[];
+        public readonly List<(Inline Element,MinecraftChatDocument Document)> HoverSpans=[];
     }
 
     // A recycled text run has no popup owner. Keep one non-interactive hint
     // in the page's visual tree and never open a detached WinUI ToolTip.
     private readonly Canvas hintLayer=new(){IsHitTestVisible=false};
-    private readonly TextBlock hintText=new(){TextWrapping=TextWrapping.Wrap,MaxLines=10,TextTrimming=TextTrimming.CharacterEllipsis};
+    private readonly RichTextBlock hintText=new(){FontFamily=new FontFamily("Consolas"),FontSize=14,TextWrapping=TextWrapping.Wrap};
     private readonly Border hint;
     private RichTextBlock? hintOwner;
 
@@ -592,7 +592,7 @@ public sealed partial class ChatPage : Page
             if(line.Tag is not LogLineState state || state.HoverSpans.Count==0)continue;
             var span=state.HoverSpans[0];
             ShowHint(line,state,span.Element.ContentStart.Offset,new Windows.Foundation.Point(8,8));
-            var opened=hint.Visibility==Visibility.Visible&&hintText.Text==span.Text&&hint.XamlRoot==line.XamlRoot;
+            var opened=hint.Visibility==Visibility.Visible&&hintText.Blocks.OfType<Paragraph>().SelectMany(p=>Runs(p.Inlines)).Select(r=>r.Text).Aggregate("",(a,b)=>a+b)==span.Document.PlainText&&hint.XamlRoot==line.XamlRoot;
             ShowHint(line,state,-1,new Windows.Foundation.Point(0,0));
             return opened&&hint.Visibility==Visibility.Collapsed;
         }
@@ -603,19 +603,33 @@ public sealed partial class ChatPage : Page
         if(hintOwner==null || (owner!=null && owner!=hintOwner))return;
         hintOwner=null;
         hint.Visibility=Visibility.Collapsed;
-        hintText.Text="";
+        hintText.Blocks.Clear();
     }
     private void ShowHint(RichTextBlock block,LogLineState state,int offset,Windows.Foundation.Point point)
     {
         var width=hintLayer.ActualWidth;
         var height=hintLayer.ActualHeight;
         if(!block.IsLoaded||!hintLayer.IsLoaded||width<=0||height<=0){HideHint();return;}
-        var text=state.HoverSpans.FirstOrDefault(span=>offset>=span.Element.ContentStart.Offset&&offset<span.Element.ContentEnd.Offset).Text;
-        if(string.IsNullOrEmpty(text)){HideHint();return;}
-        if(hintOwner!=block||hintText.Text!=text)
+        var hover=state.HoverSpans.FirstOrDefault(span=>offset>=span.Element.ContentStart.Offset&&offset<span.Element.ContentEnd.Offset).Document;
+        if(hover is null||string.IsNullOrEmpty(hover.PlainText)){HideHint();return;}
+        if(hintOwner!=block||hintText.Blocks.Count==0||string.Concat(hintText.Blocks.OfType<Paragraph>().SelectMany(p=>Runs(p.Inlines)).Select(r=>r.Text))!=hover.PlainText)
         {
             hintOwner=block;
-            hintText.Text=text;
+            hintText.Blocks.Clear();
+            var paragraph=new Paragraph{Margin=new Thickness(0)};
+            foreach(var span in hover.Spans)
+            {
+                var style=span.Style??new MinecraftChatStyle();
+                paragraph.Inlines.Add(new Run
+                {
+                    Text=span.Text,
+                    Foreground=ConsoleBrush(style.Color),
+                    FontWeight=style.Bold?Microsoft.UI.Text.FontWeights.Bold:Microsoft.UI.Text.FontWeights.Normal,
+                    FontStyle=style.Italic?FontStyle.Italic:FontStyle.Normal,
+                    TextDecorations=(style.Underlined?TextDecorations.Underline:TextDecorations.None)|(style.Strikethrough?TextDecorations.Strikethrough:TextDecorations.None)
+                });
+            }
+            hintText.Blocks.Add(paragraph);
             hint.MaxWidth=Math.Min(width,420);
             hint.MaxHeight=height;
             hint.Visibility=Visibility.Visible;
@@ -672,7 +686,8 @@ public sealed partial class ChatPage : Page
                     hyperlink.Click+=async(_,_)=>await HandleChatClickAsync(clickEvent);element=hyperlink;
                     AutomationProperties.SetHelpText(hyperlink,"交互消息。命令仅填入输入框，外部链接打开前需要确认。");
                 }
-                if(!string.IsNullOrWhiteSpace(span.HoverText))state.HoverSpans.Add((element,span.HoverText));
+                if(span.HoverDocument is {} hoverDocument)state.HoverSpans.Add((element,hoverDocument));
+                else if(!string.IsNullOrWhiteSpace(span.HoverText))state.HoverSpans.Add((element,new MinecraftChatDocument([new(span.HoverText,new MinecraftChatStyle())])));
                 paragraph.Inlines.Add(element);
             }
         }
@@ -685,7 +700,7 @@ public sealed partial class ChatPage : Page
             block.TextHighlighters.Add(mark);
         }
         AutomationProperties.SetName(block,prefix+rawText+(rich?.IsTruncated==true?"（富文本内容已截断）":""));
-        AutomationProperties.SetHelpText(block,string.Join("\n",state.HoverSpans.Select(span=>span.Text).Distinct()));
+        AutomationProperties.SetHelpText(block,string.Join("\n",state.HoverSpans.Select(span=>span.Document.PlainText).Distinct()));
     }
     private async Task HandleChatClickAsync(MinecraftChatClickEvent clickEvent)
     {

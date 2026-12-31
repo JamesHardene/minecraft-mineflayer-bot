@@ -81,6 +81,9 @@ internal static class MinecraftChatComponentTests
             """);
         Check("click stored as inert descriptor", events.Spans[0].ClickEvent == new MinecraftChatClickEvent("run_command", "/op example"));
         Check("hover component flattened", events.Spans[0].HoverText == "tooltip detail");
+        Check("hover component preserves rich colors", events.Spans[0].HoverDocument?.Spans.Count == 2 &&
+            events.Spans[0].HoverDocument.Spans[0].Style.Color == null &&
+            events.Spans[0].HoverDocument.Spans[1].Style.Bold);
         Check("events inherit", events.Spans[1].ClickEvent == events.Spans[0].ClickEvent && events.Spans[1].HoverText == "tooltip detail");
         Check("explicit null clears events", events.Spans[2].ClickEvent == null && events.Spans[2].HoverText == null);
         Check("legacy hover value", Parse("""{"text":"x","hoverEvent":{"action":"show_text","value":"legacy"}}""").Spans[0].HoverText == "legacy");
