@@ -84,7 +84,7 @@ async Task TestUpdate(string name,HttpStatusCode status,string json,string expec
     var result=await new UpdateService(client).CheckAsync();Check(name,result.Code==expected);
 }
 await TestUpdate("Update available",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.8\"}","available");
-await TestUpdate("Already latest",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.7\"}","current");
+await TestUpdate("Already latest",HttpStatusCode.OK,"{\"tag_name\":\"v2.0.8\"}","current");
 await TestUpdate("Older release",HttpStatusCode.OK,"{\"tag_name\":\"v1.9.9\"}","current");
 await TestUpdate("No release",HttpStatusCode.NotFound,"{}","no-release");
 await TestUpdate("Forbidden without quota evidence",HttpStatusCode.Forbidden,"{}","forbidden");
@@ -108,7 +108,7 @@ var fallback=new UpdateService(new HttpClient(new FakeHandler(req=>{
     apiCalls++;
     var res=new HttpResponseMessage(HttpStatusCode.Forbidden);
     if(apiCalls==1)res.Headers.Add("X-RateLimit-Remaining","0");
-    else {res.StatusCode=HttpStatusCode.OK;res.Content=new StringContent("{\"tag_name\":\"v2.0.7\"}");}
+    else {res.StatusCode=HttpStatusCode.OK;res.Content=new StringContent("{\"tag_name\":\"v2.0.8\"}");}
     return Task.FromResult(res);
 })));
 Check("Foreign redirect ignored and quota reported",(await fallback.CheckAsync()).Code=="rate-limited");
