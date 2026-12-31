@@ -231,19 +231,24 @@ public sealed partial class ChatPage : Page
         AutomationProperties.SetName(results,"历史搜索结果，选择后定位到对话");
         Grid.SetRow(results,3);historyPanel.Children.Add(results);
         Grid.SetRow(emptyState,3);historyPanel.Children.Add(emptyState);
+        // The history view is a right-side overlay.  It must own the complete
+        // pane bounds instead of being rendered as an inset card, otherwise
+        // the exposed chat surface and the 10px outer margin make the panel
+        // look like a small floating box.
         var surface=(Border)XamlReader.Load("""
-            <Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="{ThemeResource OverlayCornerRadius}"/>
+            <Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1,0,0,0" CornerRadius="0"/>
             """);
         surface.Child=historyPanel;
-        surface.Margin=new Thickness(0,2,10,2);
+        surface.Margin=new Thickness(0);
         historySplit.Pane=surface;
         historySplit.DisplayMode=SplitViewDisplayMode.Overlay;
         void ArrangePane()
         {
-            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(344,Math.Min(448,historySplit.ActualWidth*.42)));
-            var maxHeight=Math.Max(48,historySplit.ActualHeight*.34);
+            // Keep a usable dense-results width while letting the pane reach
+            // the right edge and the full height of the content area.
+            var paneLength=Math.Min(historySplit.ActualWidth,Math.Max(480,Math.Min(560,historySplit.ActualWidth*.46)));
             if(Math.Abs(historySplit.OpenPaneLength-paneLength)>0.5)historySplit.OpenPaneLength=paneLength;
-            if(Math.Abs(historyScroll.MaxHeight-maxHeight)>0.5)historyScroll.MaxHeight=maxHeight;
+            if(historyScroll.MaxHeight!=double.PositiveInfinity)historyScroll.MaxHeight=double.PositiveInfinity;
         }
         historySplit.SizeChanged+=(_,_)=>ArrangePane();Loaded+=(_,_)=>ArrangePane();
         historySplit.PaneOpened+=(_,_)=>keyword.Focus(FocusState.Programmatic);
