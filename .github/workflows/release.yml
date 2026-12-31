@@ -24,12 +24,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Detect release scope
+        id: scope
+        shell: bash
+        run: |
+          if git log -1 --pretty=%B | grep -Fq '[windows-only]'; then
+            echo 'windows_only=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'windows_only=false' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check Bash syntax
         run: |
           bash -n install.sh
           bash -n install-minecraft-bot.sh
 
       - name: Setup Zig
+        if: steps.scope.outputs.windows_only != 'true'
         run: |
           ZIG_VERSION="0.17.1"
           ZIG_TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
@@ -43,18 +54,22 @@ jobs:
           /usr/local/zig/zig version
 
       - name: Install cargo-zigbuild
+        if: steps.scope.outputs.windows_only != 'true'
         uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Install Rust musl targets and zip
+        if: steps.scope.outputs.windows_only != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y zip
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
       - name: Run Rust unit tests
+        if: steps.scope.outputs.windows_only != 'true'
         run: cargo test --locked
 
       - name: Build static Linux binaries (amd64 & arm64)
+        if: steps.scope.outputs.windows_only != 'true'
         run: |
           cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
           cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
@@ -62,6 +77,7 @@ jobs:
           ls -lh target/x86_64-unknown-linux-musl/release/mcbot target/aarch64-unknown-linux-musl/release/mcbot
 
       - name: Build release archive and checksums (MD5 & SHA-256)
+        if: steps.scope.outputs.windows_only != 'true'
         run: |
           rm -rf dist
           mkdir -p dist/minecraft-bot/bin dist/minecraft-bot/deploy
@@ -99,7 +115,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          assets=(windows/MCBot.exe windows/SHA256SUMS.txt minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256)
+          assets=(windows/MCBot.exe windows/SHA256SUMS.txt)
+          if [[ "${{ steps.scope.outputs.windows_only }}" != "true" ]]; then
+            assets+=(minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256)
+          fi
           notes=(--generate-notes)
           if [[ -f "release-notes/$TAG.md" ]]; then notes=(--notes-file "release-notes/$TAG.md"); fi
           gh release create "$TAG" "${assets[@]}" --verify-tag --title "MCBot ${TAG} · Windows / Debian" "${notes[@]}"
