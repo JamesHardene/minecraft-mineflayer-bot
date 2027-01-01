@@ -16,6 +16,10 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -437,90 +441,310 @@ async fn chat_console() -> Result<()> {
 
     println!("输入普通文本让机器人发言；以 / 开头的内容会作为 Minecraft 指令发送。");
     println!(":status 查看状态，:help 查看帮助，:quit 或 :exit 退出。");
-    print!("> ");
-    io::stdout().flush()?;
-
-    let mut stdin_reader = BufReader::new(tokio::io::stdin());
-    let mut sock_line = String::new();
-    let mut in_line = String::new();
-
-    loop {
-        sock_line.clear();
-        in_line.clear();
-        tokio::select! {
-            res = sock_reader.read_line(&mut sock_line) => {
-                match res {
-                    Ok(0) | Err(_) => {
-                        println!("\n控制连接已关闭。");
+    // The old read_line() path used canonical terminal input. A socket
+    // message could clear the visible half-line while the terminal driver
+    // retained it, so the next read returned the hidden text plus new text.
+    // Raw mode gives the application ownership of the input buffer.
+    terminal::enable_raw_mode()?;
+    let stop_key_reader = Arc::new(AtomicBool::new(false));
+    let key_reader_stop = Arc::clone(&stop_key_reader);
+    let (key_tx, mut key_rx) =
+        tokio::sync::mpsc::unbounded_channel::<std::result::Result<Event, String>>();
+    let key_reader = tokio::task::spawn_blocking(move || {
+        while !key_reader_stop.load(Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if key_tx.send(Ok(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = key_tx.send(Err(err.to_string()));
                         break;
                     }
-                    Ok(_) => {
-                        if let Ok(msg) = serde_json::from_str::<Value>(sock_line.trim()) {
-                            let ev = msg.get("event").and_then(Value::as_str).unwrap_or("");
-                            let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
-                            if ev == "message" {
-                                let t = format_clock_time_utc8(msg.get("time").and_then(Value::as_str));
-                                let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
-                                print!("\r\x1b[K{}\n> ", paint("33", &format!("[{}] {}", t, text)));
-                                io::stdout().flush()?;
-                            } else if ev == "status" {
-                                let st = msg.get("status").and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("-");
-                                print!("\r\x1b[K{}\n> ", paint("90", &format!("[状态] {}", st)));
-                                io::stdout().flush()?;
-                            } else if op == "status" && msg.get("ok").and_then(Value::as_bool) == Some(true) {
-                                if let Some(st) = msg.get("status") {
-                                    print!("\r\x1b[K{}\n> ", render_status(st));
-                                    io::stdout().flush()?;
+                },
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = key_tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let result = async {
+        let mut input = ChatInput::default();
+        redraw_chat_prompt(&input)?;
+        let mut sock_line = String::new();
+
+        loop {
+            sock_line.clear();
+            tokio::select! {
+                res = sock_reader.read_line(&mut sock_line) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            print!("\r\n控制连接已关闭。\r\n");
+                            break;
+                        }
+                        Ok(_) => {
+                            if let Ok(msg) = serde_json::from_str::<Value>(sock_line.trim()) {
+                                let ev = msg.get("event").and_then(Value::as_str).unwrap_or("");
+                                let op = msg.get("op").and_then(Value::as_str).unwrap_or("");
+                                let rendered = if ev == "message" {
+                                    let t = format_clock_time_utc8(msg.get("time").and_then(Value::as_str));
+                                    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                                    Some(paint("33", &format!("[{}] {}", t, text)))
+                                } else if ev == "status" {
+                                    let st = msg.get("status").and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("-");
+                                    Some(paint("90", &format!("[状态] {}", st)))
+                                } else if op == "status" && msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                                    msg.get("status").map(render_status)
+                                } else if (op == "say" || op == "command") && msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                                    let txt = msg.get("text").or_else(|| msg.get("command")).and_then(Value::as_str).unwrap_or("");
+                                    Some(paint("32", &format!("[已发送] {}", txt)))
+                                } else if msg.get("id").is_some() && msg.get("ok").and_then(Value::as_bool) == Some(false) {
+                                    let err = msg.get("error").and_then(Value::as_str).unwrap_or("请求失败");
+                                    Some(paint("31", &format!("[错误] {}", err)))
+                                } else {
+                                    None
+                                };
+                                if let Some(text) = rendered {
+                                    redraw_chat_message(&text, &input)?;
                                 }
-                            } else if (op == "say" || op == "command") && msg.get("ok").and_then(Value::as_bool) == Some(true) {
-                                let txt = msg.get("text").or_else(|| msg.get("command")).and_then(Value::as_str).unwrap_or("");
-                                print!("\r\x1b[K{}\n> ", paint("32", &format!("[已发送] {}", txt)));
-                                io::stdout().flush()?;
-                            } else if msg.get("id").is_some() && msg.get("ok").and_then(Value::as_bool) == Some(false) {
-                                let err = msg.get("error").and_then(Value::as_str).unwrap_or("请求失败");
-                                print!("\r\x1b[K{}\n> ", paint("31", &format!("[错误] {}", err)));
-                                io::stdout().flush()?;
                             }
                         }
                     }
                 }
-            }
-            res = stdin_reader.read_line(&mut in_line) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let input = in_line.trim();
-                        if input.is_empty() {
-                            print!("> ");
-                            io::stdout().flush()?;
-                            continue;
+                key = key_rx.recv() => {
+                    let Some(key) = key else { break; };
+                    let event = match key {
+                        Ok(ev) => ev,
+                        Err(err) => bail!("读取键盘事件失败：{}", err),
+                    };
+                    let Event::Key(key) = event else { continue; };
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        match key.code {
+                            KeyCode::Char('c') | KeyCode::Char('d') => break,
+                            KeyCode::Char('u') => {
+                                input.clear();
+                                redraw_chat_prompt(&input)?;
+                            }
+                            _ => {}
                         }
-                        if input == ":quit" || input == ":exit" {
-                            break;
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char(c) => {
+                            input.insert(c);
+                            redraw_chat_prompt(&input)?;
                         }
-                        if input == ":help" {
-                            println!("输入普通文本让机器人发言；以 / 开头的内容会作为 Minecraft 指令发送。");
-                            println!(":status 查看状态，:help 查看帮助，:quit 或 :exit 退出。");
-                            print!("> ");
-                            io::stdout().flush()?;
-                            continue;
+                        KeyCode::Backspace => {
+                            input.backspace();
+                            redraw_chat_prompt(&input)?;
                         }
-                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-                        let req = if input == ":status" {
-                            json!({ "id": format!("status-{}", ts), "op": "status" })
-                        } else if input.starts_with('/') {
-                            json!({ "id": format!("command-{}", ts), "op": "command", "text": input })
-                        } else {
-                            json!({ "id": format!("say-{}", ts), "op": "say", "text": input })
-                        };
-                        w.write_all(format!("{}\n", req).as_bytes()).await?;
-                        w.flush().await?;
+                        KeyCode::Delete => {
+                            input.delete();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::Left => {
+                            input.move_left();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::Right => {
+                            input.move_right();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::Home => {
+                            input.move_home();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::End => {
+                            input.move_end();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::Esc => {
+                            input.clear();
+                            redraw_chat_prompt(&input)?;
+                        }
+                        KeyCode::Enter => {
+                            let submitted = input.text.trim().to_string();
+                            input.clear();
+                            if submitted.is_empty() {
+                                redraw_chat_prompt(&input)?;
+                                continue;
+                            }
+                            if submitted == ":quit" || submitted == ":exit" {
+                                break;
+                            }
+                            if submitted == ":help" {
+                                print!("\r\x1b[2K输入普通文本让机器人发言；以 / 开头的内容会作为 Minecraft 指令发送。\r\n");
+                                print!(":status 查看状态，:help 查看帮助，:quit 或 :exit 退出。\r\n");
+                                redraw_chat_prompt(&input)?;
+                                continue;
+                            }
+                            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+                            let req = if submitted == ":status" {
+                                json!({ "id": format!("status-{}", ts), "op": "status" })
+                            } else if submitted.starts_with('/') {
+                                json!({ "id": format!("command-{}", ts), "op": "command", "text": submitted })
+                            } else {
+                                json!({ "id": format!("say-{}", ts), "op": "say", "text": submitted })
+                            };
+                            w.write_all(format!("{}\n", req).as_bytes()).await?;
+                            w.flush().await?;
+                            redraw_chat_prompt(&input)?;
+                        }
+                        _ => {}
                     }
                 }
             }
         }
+        Ok::<(), anyhow::Error>(())
+    }.await;
+
+    stop_key_reader.store(true, Ordering::Relaxed);
+    let _ = key_reader.await;
+    let disable_result = terminal::disable_raw_mode();
+    if let Err(err) = disable_result {
+        if result.is_ok() {
+            return Err(err.into());
+        }
     }
+    println!();
+    result
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct ChatInput {
+    text: String,
+    cursor: usize,
+}
+
+impl ChatInput {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    fn insert(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let previous = self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        self.text.drain(previous..self.cursor);
+        self.cursor = previous;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = self.text[self.cursor..]
+            .char_indices()
+            .nth(1)
+            .map(|(index, _)| self.cursor + index)
+            .unwrap_or(self.text.len());
+        self.text.drain(self.cursor..next);
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.text[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor += self.text[self.cursor..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+}
+
+#[cfg(unix)]
+fn redraw_chat_prompt(input: &ChatInput) -> Result<()> {
+    // Always render from the application-owned buffer, never from the
+    // terminal's hidden canonical input buffer.
+    print!("\r\x1b[2K> {}", input.text);
+    let remaining = display_width(&input.text[input.cursor..]);
+    if remaining > 0 {
+        print!("\x1b[{}D", remaining);
+    }
+    io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| if c.is_ascii() || c.is_control() { 1 } else { 2 })
+        .sum()
+}
+
+#[cfg(unix)]
+fn redraw_chat_message(message: &str, input: &ChatInput) -> Result<()> {
+    print!("\r\x1b[2K{}\r\n", message.replace('\n', "\r\n"));
+    redraw_chat_prompt(input)
+}
+
+#[cfg(test)]
+mod chat_input_tests {
+    use super::ChatInput;
+
+    #[test]
+    fn input_survives_a_redraw_and_continues_at_the_cursor() {
+        let mut input = ChatInput::default();
+        for c in "abc".chars() {
+            input.insert(c);
+        }
+
+        // A server message only redraws the prompt. It must not mutate the
+        // application-owned input buffer.
+        assert_eq!(input.text, "abc");
+        assert_eq!(input.cursor, 3);
+
+        input.insert('d');
+        assert_eq!(input.text, "abcd");
+    }
+
+    #[test]
+    fn editing_keeps_utf8_boundaries_valid() {
+        let mut input = ChatInput::default();
+        for c in "你好ab".chars() {
+            input.insert(c);
+        }
+        input.move_left();
+        input.backspace();
+        assert_eq!(input.text, "你好b");
+        input.move_home();
+        input.delete();
+        assert_eq!(input.text, "好b");
+    }
 }
 
 #[cfg(not(unix))]
