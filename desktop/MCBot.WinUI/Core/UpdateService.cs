@@ -39,7 +39,7 @@ public record ReleaseVersion(int Major,int Minor,int Patch,string Prerelease) : 
 public record UpdateResult(string Code,string Message,string? Version=null);
 public sealed class UpdateService
 {
-    public const string CurrentVersion="2.0.12";
+    public const string CurrentVersion="2.0.11";
     public const string Repository="https://github.com/JamesHardene/minecraft-mineflayer-bot";
     public const string LatestEndpoint="https://api.github.com/repos/JamesHardene/minecraft-mineflayer-bot/releases/latest";
     public const string LatestPage=Repository+"/releases/latest";

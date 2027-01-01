@@ -124,6 +124,16 @@ jobs:
             platforms="Windows / Debian"
             assets+=(minecraft-bot-debian.zip minecraft-bot-debian.zip.md5 minecraft-bot-debian.zip.sha256)
           fi
-          notes=(--generate-notes)
-          if [[ -f "release-notes/$TAG.md" ]]; then notes=(--notes-file "release-notes/$TAG.md"); fi
-          gh release create "$TAG" "${assets[@]}" --verify-tag --title "MCBot ${TAG} · ${platforms}" "${notes[@]}"
+          title="MCBot ${TAG} · ${platforms}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [[ -f "release-notes/$TAG.md" ]]; then
+              gh release edit "$TAG" --title "$title" --notes-file "release-notes/$TAG.md"
+            else
+              gh release edit "$TAG" --title "$title"
+            fi
+          else
+            notes=(--generate-notes)
+            if [[ -f "release-notes/$TAG.md" ]]; then notes=(--notes-file "release-notes/$TAG.md"); fi
+            gh release create "$TAG" "${assets[@]}" --verify-tag --title "$title" "${notes[@]}"
+          fi
