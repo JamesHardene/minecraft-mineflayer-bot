@@ -4,7 +4,7 @@ $work=Split-Path $Publish -Parent
 $zip=Join-Path $work 'app.zip'
 $list=Join-Path $work 'files.txt'
 $icon=Join-Path $Publish 'Assets\MCBot.ico'
-foreach($required in 'backend\mcbot-core.exe','MCBot.exe','MCBot.dll','MCBot.pri','App.xbf','MainWindow.xbf','Views\HomePage.xbf','Microsoft.WindowsAppRuntime.Bootstrap.dll','Assets\MCBot.ico'){
+foreach($required in 'backend\mcbot-core.exe','MCBot.exe','MCBot.dll','MCBot.pri','App.xbf','MainWindow.xbf','Views\HomePage.xbf','Microsoft.WindowsAppRuntime.Bootstrap.dll','Assets\MCBot.ico','Assets\MCBot-Title.png'){
     if(!(Test-Path -LiteralPath (Join-Path $Publish $required) -PathType Leaf)){throw "Missing $required"}
 }
 $runtime=(Get-Content (Join-Path $Publish 'MCBot.runtimeconfig.json') -Raw|ConvertFrom-Json).runtimeOptions
@@ -19,7 +19,7 @@ $lines=foreach($file in $files){
     $path=$file.FullName.Substring($Publish.Length+1)
     $extra=$Full -and $path -match '^(?:[^\\]+\.winmd|[\w-]+\\Microsoft\.UI\.Xaml(?:\.Phone)?\.dll\.mui|(?:createdump|RestartAgent)\.exe|Microsoft\.[\w.]+\.pri|WindowsAppRuntime\.png|workloads(?:\.\w+)?\.json|Microsoft\.UI\.Xaml\\Assets\\(?:map\.html|NoiseAsset_256x256_PNG\.png))$'
     if($Full -and $path -eq 'NpuDetect\NPUDetect.dll'){$extra=$true}
-    if((!$extra -and $path -notmatch '^(?:[^\\]+\.dll|MCBot\.(?:exe|pri|deps\.json|runtimeconfig\.json)|(?:Views\\)?\w+\.xbf|backend\\mcbot-core.exe|Assets\\MCBot.ico|Assets\\FluentSystemIcons\\(?:ic_fluent_server_24_regular.svg|LICENSE.txt|SOURCE.md)|Licenses\\[^\\]+\.(?:txt|md))$') -or $path -match 'WebView2' -or (!$Full -and $path -match 'coreclr|Microsoft.UI.Xaml.dll')){
+    if((!$extra -and $path -notmatch '^(?:[^\\]+\.dll|MCBot\.(?:exe|pri|deps\.json|runtimeconfig\.json)|(?:Views\\)?\w+\.xbf|backend\\mcbot-core.exe|Assets\\MCBot.ico|Assets\\MCBot-Title.png|Assets\\FluentSystemIcons\\(?:ic_fluent_server_24_regular.svg|LICENSE.txt|SOURCE.md)|Licenses\\[^\\]+\.(?:txt|md))$') -or $path -match 'WebView2' -or (!$Full -and $path -match 'coreclr|Microsoft.UI.Xaml.dll')){
         throw "Unexpected payload $path"
     }
     (Get-FileHash -LiteralPath $file.FullName).Hash+' '+$path

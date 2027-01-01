@@ -8,7 +8,7 @@
                   IsBackButtonVisible="False"
                   IsPaneToggleButtonVisible="True"
                   PaneToggleRequested="PaneToggleRequested">
-            <TitleBar.IconSource><ImageIconSource ImageSource="Assets/MCBot.ico" /></TitleBar.IconSource>
+            <TitleBar.IconSource><ImageIconSource ImageSource="Assets/MCBot-Title.png" /></TitleBar.IconSource>
             <AutoSuggestBox x:Name="SearchBox" PlaceholderText="查找设置" QueryIcon="Find"
                             Width="340" MaxWidth="440" AutomationProperties.Name="查找设置"
                             TextChanged="SearchTextChanged" QuerySubmitted="SearchSubmitted" />
